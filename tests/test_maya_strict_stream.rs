@@ -59,14 +59,15 @@ fn test_contents_array_and_indirect_array_preserve_exact_offsets() {
         let doc = page(contents, "<< /Font << /F1 7 0 R >> >>", &objects);
         let page = doc.page_content(0).unwrap();
         let logical = &page.stream;
-        assert_eq!(logical.bytes, [first.as_slice(), second].concat());
+        assert_eq!(logical.bytes, [first.as_slice(), b"\n", second].concat());
+        let start = first.len() + 1;
         assert_eq!(logical.parts[0].object, Some(ObjectRef::new(4, 0)));
         assert_eq!(logical.parts[0].range, 0..first.len());
-        assert_eq!(logical.parts[1].range, first.len()..first.len() + second.len());
+        assert_eq!(logical.parts[1].range, start..start + second.len());
         let tj = &logical.operators[3];
-        assert_eq!(tj.range, first.len() - 1..first.len() + 23);
-        assert_eq!(&logical.bytes[tj.range.clone()], b"[(A\\(b\\)) -20 <4 30>] TJ");
-        assert_eq!(tj.strings, [first.len()..first.len() + 8, first.len() + 13..first.len() + 19]);
+        assert_eq!(tj.range, first.len() - 1..start + 23);
+        assert_eq!(&logical.bytes[tj.range.clone()], b"[\n(A\\(b\\)) -20 <4 30>] TJ");
+        assert_eq!(tj.strings, [start..start + 8, start + 13..start + 19]);
         assert_eq!(&logical.bytes[tj.strings[0].clone()], b"(A\\(b\\))");
         assert_eq!(&logical.bytes[tj.strings[1].clone()], b"<4 30>");
         match &tj.operator {
@@ -78,7 +79,7 @@ fn test_contents_array_and_indirect_array_preserve_exact_offsets() {
             other => panic!("expected TJ, got {other:?}"),
         }
         assert_eq!(page.report.operator_count, 6);
-        assert_eq!(page.report.bytes, first.len() + second.len());
+        assert_eq!(page.report.bytes, first.len() + 1 + second.len());
         assert_eq!(page.report.bytes_consumed, logical.bytes.len());
         assert!(page.report.coverage_ok());
     }

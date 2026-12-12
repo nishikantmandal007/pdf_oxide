@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 use crate::content::parser::{build_operator, effective_max_operators};
-use crate::content::Operator;
+use crate::content::{Matrix, Operator};
 use crate::lexer::{token, Token};
 use crate::object::{Object, ObjectRef};
 use crate::parser::parse_dictionary;
@@ -64,6 +64,8 @@ pub struct ContentStream {
     pub operators: Vec<SpannedOperator>,
     /// Forms invoked in operator order.
     pub forms: Vec<FormInvocation>,
+    /// Resources in scope for this stream.
+    pub resources: Dictionary,
     /// Final parser offset, including any trailing trivia.
     pub bytes_consumed: usize,
 }
@@ -110,6 +112,10 @@ pub struct InlineImageRanges {
 pub struct FormInvocation {
     /// Index of the invoking `Do` in its parent's operator list.
     pub operator_index: usize,
+    /// The Form XObject, when it is an indirect object.
+    pub object: Option<ObjectRef>,
+    /// The Form's `/Matrix`, mapping form space to the invoking user space.
+    pub matrix: Matrix,
     /// Decoded Form content with ranges relative to that Form.
     pub stream: ContentStream,
 }
@@ -168,6 +174,12 @@ impl Reader<'_> {
         stream: Object,
         object: Option<ObjectRef>,
     ) -> Result<()> {
+        if !bytes.is_empty() {
+            // Parts divide only at token boundaries, so readers separate them
+            // with whitespace; without it `ET` + `BT` would read as `ETBT`.
+            bytes.push(b'\n');
+            self.report.bytes += 1;
+        }
         let start = bytes.len();
         let decoded = decode(self.document, stream, object)?;
         if decoded.len() > MAX_CONTENT_BYTES - self.report.bytes {
@@ -211,8 +223,8 @@ impl Reader<'_> {
                 (operator, Some(ranges))
             } else {
                 let operator = build_operator(name, operands);
-                if let Some(stream) = self.validate_resource(&operator, resources, start)? {
-                    forms.push(FormInvocation { operator_index: operators.len(), stream });
+                if let Some((object, matrix, stream)) = self.validate_resource(&operator, resources, start)? {
+                    forms.push(FormInvocation { operator_index: operators.len(), object, matrix, stream });
                 }
                 (operator, None)
             };
@@ -226,7 +238,7 @@ impl Reader<'_> {
         balance.finish(cursor.pos)?;
         let bytes_consumed = cursor.pos;
         self.report.bytes_consumed += bytes_consumed;
-        Ok(ContentStream { bytes, parts, operators, forms, bytes_consumed })
+        Ok(ContentStream { bytes, parts, operators, forms, resources: resources.clone(), bytes_consumed })
     }
 
     fn validate_resource(
@@ -234,7 +246,7 @@ impl Reader<'_> {
         operator: &Operator,
         resources: &Dictionary,
         offset: usize,
-    ) -> Result<Option<ContentStream>> {
+    ) -> Result<Option<(Option<ObjectRef>, Matrix, ContentStream)>> {
         let (category, name) = match operator {
             Operator::Do { name } => ("XObject", name.as_str()),
             Operator::Tf { font, .. } => ("Font", font.as_str()),
@@ -251,7 +263,9 @@ impl Reader<'_> {
                     Some("Image") => Ok(None),
                     Some("Form") => {
                         let form_resources = self::resources(self.document, dict)?;
-                        self.form(value, reference, form_resources.as_ref(), offset).map(Some)
+                        let matrix = form_matrix(self.document, dict).map_err(|err| error(offset, err.to_string()))?;
+                        let stream = self.form(value.clone(), reference, form_resources.as_ref(), offset)?;
+                        Ok(Some((reference, matrix, stream)))
                     },
                     _ => Err(error(offset, format!("unsupported subtype for XObject /{name}"))),
                 }
@@ -430,7 +444,7 @@ fn resolve_filter_entry(document: &PdfDocument, value: &Object) -> Result<Object
     }
 }
 
-fn resolve(document: &PdfDocument, value: &Object) -> Result<(Object, Option<ObjectRef>)> {
+pub(super) fn resolve(document: &PdfDocument, value: &Object) -> Result<(Object, Option<ObjectRef>)> {
     resolve_with(document, value, load_reference)
 }
 
@@ -505,7 +519,7 @@ fn dictionary<'a>(value: &'a Object, context: &str) -> Result<&'a Dictionary> {
     }
 }
 
-fn resources(document: &PdfDocument, owner: &Dictionary) -> Result<Option<Dictionary>> {
+pub(super) fn resources(document: &PdfDocument, owner: &Dictionary) -> Result<Option<Dictionary>> {
     match owner.get("Resources") {
         None => Ok(None),
         Some(value) => match resolve(document, value)?.0 {
@@ -516,7 +530,28 @@ fn resources(document: &PdfDocument, owner: &Dictionary) -> Result<Option<Dictio
     }
 }
 
-fn named_resource(
+fn form_matrix(document: &PdfDocument, form: &Dictionary) -> Result<Matrix> {
+    let Some(value) = form.get("Matrix") else {
+        return Ok(Matrix::identity());
+    };
+    let invalid = || Error::InvalidPdf("Form /Matrix must be an array of six numbers".into());
+    let items = match resolve(document, value)?.0 {
+        Object::Array(items) if items.len() == 6 => items,
+        _ => return Err(invalid()),
+    };
+    let mut numbers = [0.0f32; 6];
+    for (slot, item) in numbers.iter_mut().zip(&items) {
+        *slot = match resolve(document, item)?.0 {
+            Object::Integer(n) => n as f32,
+            Object::Real(n) => n as f32,
+            _ => return Err(invalid()),
+        };
+    }
+    let [a, b, c, d, e, f] = numbers;
+    Ok(Matrix { a, b, c, d, e, f })
+}
+
+pub(super) fn named_resource(
     document: &PdfDocument,
     resources: &Dictionary,
     category: &str,

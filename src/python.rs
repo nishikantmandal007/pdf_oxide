@@ -105,6 +105,50 @@ impl PyMayaDocument {
         Ok((m.a, m.b, m.c, m.d, m.e, m.f))
     }
 
+    /// Return every glyph the page shows, Form glyphs included, in execution order.
+    fn extract_glyphs<'py>(&self, py: Python<'py>, page: usize) -> PyResult<Bound<'py, pyo3::types::PyList>> {
+        let glyphs = self.inner.page_glyphs(page).map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        let list = pyo3::types::PyList::empty(py);
+        for glyph in glyphs {
+            let dict = pyo3::types::PyDict::new(py);
+            let point = |p: crate::geometry::Point| (p.x, p.y);
+            let m = glyph.rendering_matrix;
+            dict.set_item("id", glyph.id.to_string())?;
+            dict.set_item("path", glyph.id.path.clone())?;
+            dict.set_item("operator", glyph.id.operator)?;
+            dict.set_item("string", glyph.id.string)?;
+            dict.set_item("offset", glyph.id.offset)?;
+            dict.set_item("len", glyph.id.len)?;
+            dict.set_item("forms", glyph.forms.iter().map(|r| r.map(|r| (r.id, r.gen))).collect::<Vec<_>>())?;
+            dict.set_item("code", glyph.code)?;
+            dict.set_item("bytes", PyBytes::new(py, &glyph.bytes))?;
+            dict.set_item("unicode", glyph.unicode)?;
+            dict.set_item("font_resource", glyph.font_resource)?;
+            dict.set_item("font_object", glyph.font_object.map(|r| (r.id, r.gen)))?;
+            dict.set_item("base_font", glyph.base_font)?;
+            dict.set_item("font_size", glyph.font_size)?;
+            dict.set_item("character_spacing", glyph.character_spacing)?;
+            dict.set_item("word_spacing", glyph.word_spacing)?;
+            dict.set_item("horizontal_scaling", glyph.horizontal_scaling)?;
+            dict.set_item("rise", glyph.rise)?;
+            dict.set_item("render_mode", glyph.render_mode)?;
+            dict.set_item("fill_space", glyph.fill.space)?;
+            dict.set_item("fill", glyph.fill.components)?;
+            dict.set_item("stroke_space", glyph.stroke.space)?;
+            dict.set_item("stroke", glyph.stroke.components)?;
+            dict.set_item("width", glyph.width)?;
+            dict.set_item("ascent", glyph.ascent)?;
+            dict.set_item("descent", glyph.descent)?;
+            dict.set_item("rendering_matrix", (m.a, m.b, m.c, m.d, m.e, m.f))?;
+            dict.set_item("origin", point(glyph.origin))?;
+            dict.set_item("quad", glyph.quad.map(point).to_vec())?;
+            dict.set_item("advance", glyph.advance)?;
+            dict.set_item("effective_size", glyph.effective_size)?;
+            list.append(dict)?;
+        }
+        Ok(list)
+    }
+
     /// Return (x0, y0, x1, y1) in rotated, CropBox-relative display page space.
     fn page_rect(&self, page: usize) -> PyResult<crate::maya::geometry::PageRect> {
         self.inner.page_rect(page).map_err(|e| PyRuntimeError::new_err(e.to_string()))

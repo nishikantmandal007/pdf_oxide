@@ -8,6 +8,8 @@
 //! their coordinate system separately.
 
 pub mod geometry;
+pub mod glyphs;
+mod standard_fonts;
 pub mod session;
 pub mod stream;
 

@@ -111,6 +111,13 @@ impl MayaDocument {
         PageContent::read(&self.document, page)
     }
 
+    /// Execute the page's strict content and return every glyph, Form glyphs included.
+    pub fn page_glyphs(&self, page: usize) -> Result<Vec<super::glyphs::GlyphRecord>> {
+        let content = self.page_content(page)?;
+        let geometry = self.page_geometry(page)?;
+        super::glyphs::page_glyphs(&self.document, &content, &geometry)
+    }
+
     /// Return coverage for the decoded page content and invoked Forms.
     pub fn page_content_report(&self, page: usize) -> Result<PageContentReport> {
         Ok(self.page_content(page)?.report)
