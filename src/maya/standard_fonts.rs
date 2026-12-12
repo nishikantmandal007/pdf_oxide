@@ -33,7 +33,7 @@ pub(super) fn width(font: &str, glyph: &str) -> Option<f32> {
 }
 
 /// Glyph name for `code` in a named base encoding.
-pub(super) fn encoding(name: &str, code: u8) -> Option<&'static str> {
+pub(crate) fn encoding(name: &str, code: u8) -> Option<&'static str> {
     let table = match name {
         "StandardEncoding" => &STANDARD,
         "WinAnsiEncoding" => &WIN_ANSI,

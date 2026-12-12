@@ -854,6 +854,432 @@ fn parse_top_dict_with_charstrings(dict_data: &[u8]) -> (i32, i32, i32) {
     (charstrings_offset, encoding_offset, charset_offset)
 }
 
+#[derive(Clone, Copy)]
+enum CffOperand<'a> {
+    Int(i32, &'a [u8]),
+    Raw(&'a [u8]),
+}
+
+type DictEntries<'a> = Vec<(Vec<CffOperand<'a>>, u16)>;
+
+fn parse_dict_entries(dict: &[u8]) -> Option<DictEntries<'_>> {
+    let mut entries = Vec::new();
+    let mut operands = Vec::new();
+    let mut pos = 0;
+    while pos < dict.len() {
+        let b0 = dict[pos];
+        if b0 <= 21 {
+            let op = if b0 == 12 {
+                pos += 1;
+                (12u16 << 8) | u16::from(*dict.get(pos)?)
+            } else {
+                u16::from(b0)
+            };
+            entries.push((std::mem::take(&mut operands), op));
+            pos += 1;
+        } else if b0 == 30 {
+            let (_, used) = parse_dict_operand(dict, pos)?;
+            operands.push(CffOperand::Raw(dict.get(pos..pos + used)?));
+            pos += used;
+        } else {
+            let (val, used) = parse_dict_operand(dict, pos)?;
+            operands.push(CffOperand::Int(val, dict.get(pos..pos + used)?));
+            pos += used;
+        }
+    }
+    operands.is_empty().then_some(entries)
+}
+
+fn build_cff_index(entries: &[&[u8]]) -> Option<Vec<u8>> {
+    let count = u16::try_from(entries.len()).ok()?;
+    if count == 0 {
+        return Some(vec![0, 0]);
+    }
+    let total: usize = entries.iter().try_fold(0usize, |acc, e| acc.checked_add(e.len()))?;
+    let last_offset = u32::try_from(total.checked_add(1)?).ok()?;
+    let off_size = match last_offset {
+        0..=0xFF => 1,
+        0x100..=0xFFFF => 2,
+        0x1_0000..=0xFF_FFFF => 3,
+        _ => 4,
+    };
+    let mut out = Vec::with_capacity(3 + (entries.len() + 1) * off_size + total);
+    out.extend_from_slice(&count.to_be_bytes());
+    out.push(off_size as u8);
+    let mut cursor = 1u32;
+    for entry in entries.iter().copied().chain([&[][..]]) {
+        out.extend_from_slice(&cursor.to_be_bytes()[4 - off_size..]);
+        cursor = cursor.checked_add(u32::try_from(entry.len()).ok()?)?;
+    }
+    for entry in entries {
+        out.extend_from_slice(entry);
+    }
+    Some(out)
+}
+
+fn dict_int(operands: &[CffOperand<'_>], index: usize) -> Option<i32> {
+    match operands.get(index) {
+        Some(CffOperand::Int(v, _)) => Some(*v),
+        _ => None,
+    }
+}
+
+fn last_offset(operands: &[CffOperand<'_>]) -> Option<usize> {
+    usize::try_from(dict_int(operands, operands.len().checked_sub(1)?)?).ok()
+}
+
+fn private_range(operands: &[CffOperand<'_>]) -> Option<(usize, usize)> {
+    let size = usize::try_from(dict_int(operands, operands.len().checked_sub(2)?)?).ok()?;
+    Some((last_offset(operands)?, size))
+}
+
+fn put_raw(operands: &[CffOperand<'_>], op: u16, out: &mut Vec<u8>) {
+    for operand in operands {
+        match operand {
+            CffOperand::Int(_, raw) | CffOperand::Raw(raw) => out.extend_from_slice(raw),
+        }
+    }
+    put_op(op, out);
+}
+
+fn put_op(op: u16, out: &mut Vec<u8>) {
+    if op >= 0x0C00 {
+        out.extend_from_slice(&[12, (op & 0xFF) as u8]);
+    } else {
+        out.push(op as u8);
+    }
+}
+
+fn put_fixed_int(value: usize, out: &mut Vec<u8>) -> Option<()> {
+    out.push(29);
+    out.extend_from_slice(&i32::try_from(value).ok()?.to_be_bytes());
+    Some(())
+}
+
+fn put_short(value: i32, out: &mut Vec<u8>) -> Option<()> {
+    out.push(28);
+    out.extend_from_slice(&i16::try_from(value).ok()?.to_be_bytes());
+    Some(())
+}
+
+const STANDARD_STRINGS: u16 = 391;
+const DROPPED_TOP_OPS: [u16; 13] = [0, 1, 2, 3, 4, 13, 14, 0x0C00, 0x0C15, 0x0C16, 0x0C17, 0x0C23, 0x0C26];
+
+fn parse_fd_select(data: &[u8], offset: usize, glyphs: usize) -> Option<Vec<u8>> {
+    match *data.get(offset)? {
+        0 => Some(data.get(offset + 1..offset + 1 + glyphs)?.to_vec()),
+        3 => {
+            let ranges = usize::from(u16::from_be_bytes(data.get(offset + 1..offset + 3)?.try_into().ok()?));
+            let mut fds = vec![0u8; glyphs];
+            for index in 0..ranges {
+                let at = offset + 3 + index * 3;
+                let first = usize::from(u16::from_be_bytes(data.get(at..at + 2)?.try_into().ok()?));
+                let next = usize::from(u16::from_be_bytes(data.get(at + 3..at + 5)?.try_into().ok()?));
+                let fd = *data.get(at + 2)?;
+                fds.get_mut(first..next.min(glyphs))?.fill(fd);
+            }
+            Some(fds)
+        },
+        _ => None,
+    }
+}
+
+fn parse_custom_encoding(data: &[u8], offset: usize) -> Option<(Vec<(u8, u16)>, Vec<(u8, u16)>)> {
+    let format = *data.get(offset)?;
+    let mut pos = offset + 1;
+    let mut primary = Vec::new();
+    match format & 0x7F {
+        0 => {
+            let count = usize::from(*data.get(pos)?);
+            for gid in 1..=count {
+                primary.push((*data.get(pos + gid)?, u16::try_from(gid).ok()?));
+            }
+            pos += 1 + count;
+        },
+        1 => {
+            let ranges = usize::from(*data.get(pos)?);
+            let mut gid = 1u16;
+            for index in 0..ranges {
+                let first = *data.get(pos + 1 + index * 2)?;
+                let left = *data.get(pos + 2 + index * 2)?;
+                for step in 0..=left {
+                    primary.push((first.checked_add(step)?, gid));
+                    gid = gid.checked_add(1)?;
+                }
+            }
+            pos += 1 + ranges * 2;
+        },
+        _ => return None,
+    }
+    let mut supplements = Vec::new();
+    if format & 0x80 != 0 {
+        let count = usize::from(*data.get(pos)?);
+        for index in 0..count {
+            let at = pos + 1 + index * 3;
+            supplements.push((*data.get(at)?, u16::from_be_bytes(data.get(at + 1..at + 3)?.try_into().ok()?)));
+        }
+    }
+    Some((primary, supplements))
+}
+
+/// Rebuilds a bare CFF font program holding only what the kept glyphs need.
+///
+/// `charstrings[gid]` is the new Type 2 charstring for every output glyph; the
+/// glyph count is `charstrings.len()`. Subroutines, glyph names, encoding codes,
+/// FDSelect entries and strings of removed glyphs are not carried over.
+pub(crate) fn rebuild_cff(
+    data: &[u8],
+    kept: &std::collections::BTreeSet<u16>,
+    charstrings: &[Vec<u8>],
+    font_bbox: [i32; 4],
+) -> Option<Vec<u8>> {
+    if data.len() < 4 || data[0] != 1 {
+        return None;
+    }
+    let (names, after_names) = parse_index(data, usize::from(data[2]))?;
+    let [font_name] = names.as_slice() else { return None };
+    let (dicts, after_top) = parse_index(data, after_names)?;
+    let [top_raw] = dicts.as_slice() else { return None };
+    let (strings, _) = parse_index(data, after_top)?;
+    let top = parse_dict_entries(top_raw)?;
+    let find = |op: u16| top.iter().find(|(_, o)| *o == op).map(|(operands, _)| operands.as_slice());
+
+    let (old_charstrings, _) = parse_index(data, last_offset(find(17)?)?)?;
+    let glyphs = charstrings.len();
+    if glyphs == 0 || glyphs > old_charstrings.len() || kept.last().is_some_and(|&g| usize::from(g) >= glyphs) {
+        return None;
+    }
+    let cid_keyed = find(0x0C1E).is_some();
+    let sids = match find(15).map(last_offset) {
+        None | Some(Some(0)) => (0..old_charstrings.len()).map(|g| u16::try_from(g).ok()).collect::<Option<Vec<_>>>()?,
+        Some(Some(offset)) if offset > 2 => parse_charset(data, offset, old_charstrings.len())?,
+        _ => return None,
+    };
+    if sids.len() < glyphs {
+        return None;
+    }
+
+    let mut used_strings = std::collections::BTreeSet::new();
+    let mut note = |sid: u16| {
+        if sid >= STANDARD_STRINGS {
+            used_strings.insert(sid);
+        }
+    };
+    if let Some(ros) = find(0x0C1E) {
+        note(u16::try_from(dict_int(ros, 0)?).ok()?);
+        note(u16::try_from(dict_int(ros, 1)?).ok()?);
+    }
+    if !cid_keyed {
+        kept.iter().for_each(|&gid| note(sids[usize::from(gid)]));
+    }
+    let new_strings: Vec<&[u8]> = used_strings
+        .iter()
+        .map(|&sid| strings.get(usize::from(sid - STANDARD_STRINGS)).copied())
+        .collect::<Option<_>>()?;
+    let remap = |sid: u16| -> Option<u16> {
+        if sid < STANDARD_STRINGS {
+            return Some(sid);
+        }
+        let rank = used_strings.iter().position(|&s| s == sid)?;
+        STANDARD_STRINGS.checked_add(u16::try_from(rank).ok()?)
+    };
+
+    let mut charset = vec![0u8];
+    for gid in 1..glyphs {
+        let entry = if !kept.contains(&(gid as u16)) {
+            0
+        } else if cid_keyed {
+            sids[gid]
+        } else {
+            remap(sids[gid])?
+        };
+        charset.extend_from_slice(&entry.to_be_bytes());
+    }
+
+    let encoding = match find(16).map(last_offset) {
+        Some(Some(offset)) if offset > 1 && !cid_keyed => {
+            let (primary, supplements) = parse_custom_encoding(data, offset)?;
+            let kept_codes: Vec<(u8, u16)> =
+                primary.into_iter().filter(|(_, gid)| kept.contains(gid) && usize::from(*gid) < glyphs).collect();
+            let count = kept_codes.iter().map(|&(_, gid)| gid).max().unwrap_or(0);
+            let mut codes = vec![0u8; usize::from(count)];
+            for (code, gid) in kept_codes {
+                codes[usize::from(gid) - 1] = code;
+            }
+            let kept_sids: std::collections::BTreeSet<u16> = kept.iter().map(|&g| sids[usize::from(g)]).collect();
+            let extra: Vec<(u8, u16)> = supplements
+                .into_iter()
+                .filter(|(_, sid)| kept_sids.contains(sid))
+                .map(|(code, sid)| Some((code, remap(sid)?)))
+                .collect::<Option<_>>()?;
+            let mut out = vec![if extra.is_empty() { 0 } else { 0x80 }, u8::try_from(count).ok()?];
+            out.extend_from_slice(&codes);
+            if !extra.is_empty() {
+                out.push(u8::try_from(extra.len()).ok()?);
+                for (code, sid) in extra {
+                    out.push(code);
+                    out.extend_from_slice(&sid.to_be_bytes());
+                }
+            }
+            Some(out)
+        },
+        Some(Some(offset)) if offset > 1 => return None,
+        _ => None,
+    };
+
+    let fd_select = match find(0x0C25) {
+        Some(operands) => {
+            let fds = parse_fd_select(data, last_offset(operands)?, old_charstrings.len())?;
+            let mut out = vec![0u8];
+            out.extend((0..glyphs).map(|gid| if kept.contains(&(gid as u16)) { fds[gid] } else { 0 }));
+            Some(out)
+        },
+        None => None,
+    };
+
+    let clean_private = |(offset, size): (usize, usize)| -> Option<Vec<u8>> {
+        let mut out = Vec::new();
+        for (operands, op) in parse_dict_entries(data.get(offset..offset.checked_add(size)?)?)? {
+            if !matches!(op, 6..=11 | 19..=21 | 0x0C09..=0x0C13) {
+                return None;
+            }
+            if op != 19 {
+                put_raw(&operands, op, &mut out);
+            }
+        }
+        Some(out)
+    };
+    let mut privates = Vec::new();
+    let mut font_dicts = Vec::new();
+    if let Some(operands) = find(0x0C24) {
+        let (raws, _) = parse_index(data, last_offset(operands)?)?;
+        for raw in raws {
+            let entries = parse_dict_entries(raw)?;
+            let range = entries.iter().find(|(_, op)| *op == 18).and_then(|(o, _)| private_range(o))?;
+            privates.push(clean_private(range)?);
+            let kept_entries: Vec<_> =
+                entries.into_iter().filter(|(_, op)| !DROPPED_TOP_OPS.contains(op) && *op != 18).collect();
+            if kept_entries.iter().any(|(_, op)| matches!(op, 15 | 16 | 17 | 0x0C1E | 0x0C24 | 0x0C25)) {
+                return None;
+            }
+            font_dicts.push(kept_entries);
+        }
+    } else if let Some(operands) = find(18) {
+        privates.push(clean_private(private_range(operands)?)?);
+    }
+
+    let charstring_refs: Vec<&[u8]> = charstrings.iter().map(Vec::as_slice).collect();
+    let charstrings_index = build_cff_index(&charstring_refs)?;
+    let string_index = build_cff_index(&new_strings)?;
+    let name_index = build_cff_index(&[strip_subset_prefix_bytes(font_name)])?;
+
+    let encode_top = |offsets: &[usize; 6]| -> Option<Vec<u8>> {
+        let [charset_at, encoding_at, charstrings_at, private_at, fd_array_at, fd_select_at] = *offsets;
+        let mut out = Vec::new();
+        for (operands, op) in &top {
+            match *op {
+                op if DROPPED_TOP_OPS.contains(&op) => {},
+                5 => {
+                    font_bbox.iter().try_for_each(|&v| put_short(v, &mut out))?;
+                    put_op(5, &mut out);
+                },
+                15 => {
+                    put_fixed_int(charset_at, &mut out)?;
+                    put_op(15, &mut out);
+                },
+                16 if encoding.is_some() => {
+                    put_fixed_int(encoding_at, &mut out)?;
+                    put_op(16, &mut out);
+                },
+                17 => {
+                    put_fixed_int(charstrings_at, &mut out)?;
+                    put_op(17, &mut out);
+                },
+                18 if font_dicts.is_empty() => {
+                    put_fixed_int(privates.first()?.len(), &mut out)?;
+                    put_fixed_int(private_at, &mut out)?;
+                    put_op(18, &mut out);
+                },
+                0x0C24 => {
+                    put_fixed_int(fd_array_at, &mut out)?;
+                    put_op(0x0C24, &mut out);
+                },
+                0x0C25 => {
+                    put_fixed_int(fd_select_at, &mut out)?;
+                    put_op(0x0C25, &mut out);
+                },
+                0x0C1E => {
+                    put_short(i32::from(remap(u16::try_from(dict_int(operands, 0)?).ok()?)?), &mut out)?;
+                    put_short(i32::from(remap(u16::try_from(dict_int(operands, 1)?).ok()?)?), &mut out)?;
+                    put_raw(&operands[2..], 0x0C1E, &mut out);
+                },
+                18 | 0x0C14 => return None,
+                op => put_raw(operands, op, &mut out),
+            }
+        }
+        if find(15).is_none() {
+            put_fixed_int(charset_at, &mut out)?;
+            put_op(15, &mut out);
+        }
+        Some(out)
+    };
+    let encode_fd_array = |private_at: usize| -> Option<Vec<u8>> {
+        let mut cursor = private_at;
+        let mut dicts = Vec::new();
+        for (entries, private) in font_dicts.iter().zip(&privates) {
+            let mut out = Vec::new();
+            for (operands, op) in entries {
+                put_raw(operands, *op, &mut out);
+            }
+            put_fixed_int(private.len(), &mut out)?;
+            put_fixed_int(cursor, &mut out)?;
+            put_op(18, &mut out);
+            cursor += private.len();
+            dicts.push(out);
+        }
+        let refs: Vec<&[u8]> = dicts.iter().map(Vec::as_slice).collect();
+        build_cff_index(&refs)
+    };
+
+    let top_len = build_cff_index(&[encode_top(&[0; 6])?.as_slice()])?.len();
+    let fd_array_len = if font_dicts.is_empty() { 0 } else { encode_fd_array(0)?.len() };
+    let charset_at = 4 + name_index.len() + top_len + string_index.len() + 2;
+    let encoding_at = charset_at + charset.len();
+    let fd_select_at = encoding_at + encoding.as_ref().map_or(0, Vec::len);
+    let charstrings_at = fd_select_at + fd_select.as_ref().map_or(0, Vec::len);
+    let fd_array_at = charstrings_at + charstrings_index.len();
+    let private_at = fd_array_at + fd_array_len;
+    let top_index = build_cff_index(&[
+        encode_top(&[charset_at, encoding_at, charstrings_at, private_at, fd_array_at, fd_select_at])?.as_slice(),
+    ])?;
+    if top_index.len() != top_len {
+        return None;
+    }
+
+    let mut out = vec![1, 0, 4, 4];
+    out.extend_from_slice(&name_index);
+    out.extend_from_slice(&top_index);
+    out.extend_from_slice(&string_index);
+    out.extend_from_slice(&[0, 0]);
+    out.extend_from_slice(&charset);
+    out.extend_from_slice(encoding.as_deref().unwrap_or_default());
+    out.extend_from_slice(fd_select.as_deref().unwrap_or_default());
+    out.extend_from_slice(&charstrings_index);
+    if !font_dicts.is_empty() {
+        out.extend_from_slice(&encode_fd_array(private_at)?);
+    }
+    privates.iter().for_each(|private| out.extend_from_slice(private));
+    Some(out)
+}
+
+fn strip_subset_prefix_bytes(name: &[u8]) -> &[u8] {
+    if name.len() > 7 && name[6] == b'+' && name[..6].iter().all(u8::is_ascii_uppercase) {
+        &name[7..]
+    } else {
+        name
+    }
+}
+
 /// Read the 2-byte big-endian `count` field at the start of a CFF INDEX
 /// header (CFF spec §5). For the CharStrings INDEX, this count is `nGlyphs`.
 ///

@@ -107,17 +107,126 @@ pub struct InlineImageRanges {
     pub ei: Range<usize>,
 }
 
-/// A single execution site of a Form XObject.
+/// How a nested content stream is invoked from its parent stream or page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SurfaceKind {
+    /// Form XObject invoked by `Do`.
+    Form,
+    /// Tiling Pattern (`PatternType 1`) selected by `scn` or `SCN`.
+    Pattern {
+        /// `true` for `SCN` (stroke), `false` for `scn` (fill).
+        stroke: bool,
+    },
+    /// Soft-mask transparency group (`/ExtGState` `/SMask` `/G`) selected by `gs`.
+    SoftMask {
+        /// Name of the `/ExtGState` resource in the parent stream's `/Resources`.
+        gs_name: String,
+    },
+    /// Type 3 font `/CharProcs` stream executed by a text-showing glyph.
+    CharProc {
+        /// Zero-based glyph ordinal within the invoking show operator.
+        glyph_index: usize,
+        /// Show-string index within the operator (`TJ` element index, else `0`).
+        string: usize,
+        /// Byte offset of the character code within that show string.
+        offset: usize,
+        /// Indirect reference to the Type 3 font dictionary, if indirect.
+        font_object: Option<ObjectRef>,
+        /// Resource name used by `Tf`, or `None` when set via `ExtGState /Font`.
+        font_resource: Option<String>,
+        /// Glyph name in the Type 3 font's `/CharProcs`.
+        glyph_name: String,
+    },
+    /// Page annotation `/AP` appearance stream (ISO 32000-1 §12.5.5).
+    Annotation {
+        /// Index of the annotation in the page's `/Annots` array.
+        annot_index: usize,
+        /// Indirect reference to the annotation dictionary, if indirect.
+        annot_object: Option<ObjectRef>,
+        /// Key path inside `/AP`, e.g. `["N"]` or `["R", "Roll"]`.
+        ap_path: Vec<String>,
+    },
+}
+
+/// A single execution site of a Form XObject or nested content surface.
 #[derive(Debug)]
 pub struct FormInvocation {
-    /// Index of the invoking `Do` in its parent's operator list.
+    /// Index of the invoking operator in its parent's operator list, or
+    /// `parent.operators.len() + slot` for page annotation appearances.
     pub operator_index: usize,
-    /// The Form XObject, when it is an indirect object.
+    /// Kind of nested content surface.
+    pub kind: SurfaceKind,
+    /// The nested stream object, when it is an indirect object.
     pub object: Option<ObjectRef>,
-    /// The Form's `/Matrix`, mapping form space to the invoking user space.
+    /// Transform mapping the surface's coordinate system to the invoking user space.
     pub matrix: Matrix,
-    /// Decoded Form content with ranges relative to that Form.
+    /// The surface's `/BBox` in its own coordinate space (`[left, bottom, right, top]`),
+    /// normalized so `x0 <= x1` and `y0 <= y1`, used for the implicit clip (§8.10.1).
+    pub bbox: Option<[f32; 4]>,
+    /// Decoded content with ranges relative to that surface.
     pub stream: ContentStream,
+}
+
+impl FormInvocation {
+    /// Append this invocation's steps to a glyph execution path.
+    pub fn push_path(&self, path: &mut Vec<usize>) {
+        path.push(self.operator_index);
+        if let SurfaceKind::CharProc { glyph_index, .. } = self.kind {
+            path.push(glyph_index);
+        }
+    }
+
+    /// Pop this invocation's steps from a glyph execution path.
+    pub fn pop_path(&self, path: &mut Vec<usize>) {
+        if matches!(self.kind, SurfaceKind::CharProc { .. }) {
+            path.pop();
+        }
+        path.pop();
+    }
+
+    /// Build the child execution path for this invocation.
+    pub fn child_path(&self, parent: &[usize]) -> Vec<usize> {
+        let mut path = parent.to_vec();
+        self.push_path(&mut path);
+        path
+    }
+}
+
+#[derive(Clone)]
+struct Type3Context {
+    font_object: Option<ObjectRef>,
+    font_resource: Option<String>,
+    resources: Option<Dictionary>,
+    char_procs: Dictionary,
+    base_encoding: String,
+    differences: HashMap<u8, String>,
+}
+
+impl Type3Context {
+    fn glyph_name(&self, byte: u8) -> Option<&str> {
+        self.differences
+            .get(&byte)
+            .map(String::as_str)
+            .or_else(|| super::standard_fonts::encoding(&self.base_encoding, byte))
+    }
+}
+
+pub(crate) fn read_resource_content(
+    document: &PdfDocument,
+    value: Object,
+    reference: Option<ObjectRef>,
+    inherited: &Dictionary,
+) -> Result<ContentStream> {
+    let dict = value.as_dict().ok_or_else(|| decode_error("expected a resource stream"))?;
+    let resources = resources(document, dict)?;
+    let mut reader = Reader {
+        document,
+        page_resources: inherited,
+        active_forms: Vec::new(),
+        operator_cap: effective_max_operators(),
+        report: PageContentReport::default(),
+    };
+    reader.form(value, reference, resources.as_ref(), None, 0)
 }
 
 impl PageContent {
@@ -163,8 +272,80 @@ impl Reader<'_> {
                 stream => self.append_stream(&mut bytes, &mut parts, stream, object)?,
             }
         }
-        let stream = self.parse(bytes, parts, resources)?;
+        let mut stream = self.parse(bytes, parts, resources, None)?;
+        self.read_annotations(page, &mut stream)?;
         Ok(PageContent { stream, report: self.report })
+    }
+
+    fn read_annotations(&mut self, page: &Dictionary, stream: &mut ContentStream) -> Result<()> {
+        let Some(annots) = page.get("Annots") else { return Ok(()) };
+        let (annots, _) = resolve(self.document, annots)?;
+        let Object::Array(items) = annots else { return Ok(()) };
+        let mut ap_slot = 0usize;
+        for (annot_index, item) in items.iter().enumerate() {
+            let (annot_val, annot_ref) = resolve(self.document, item)?;
+            let Some(annot_dict) = annot_val.as_dict() else { continue };
+            let rect = rect_entry(self.document, annot_dict, "Rect")?;
+            let Some(ap_entry) = annot_dict.get("AP") else { continue };
+            let (ap_val, _) = resolve(self.document, ap_entry)?;
+            let Some(ap_dict) = ap_val.as_dict() else { continue };
+            for key in ["N", "R", "D"] {
+                let Some(entry_val) = ap_dict.get(key) else { continue };
+                let (val, obj_ref) = resolve(self.document, entry_val)?;
+                match &val {
+                    Object::Stream { dict, .. } => {
+                        let form_resources = self::resources(self.document, dict)?;
+                        let matrix = form_matrix(self.document, dict)?;
+                        let bbox = rect_entry(self.document, dict, "BBox")?;
+                        let aa = ap_matrix(matrix, bbox, rect);
+                        let ap_stream = self.form(val.clone(), obj_ref, form_resources.as_ref(), None, 0)?;
+                        stream.forms.push(FormInvocation {
+                            operator_index: stream.operators.len() + ap_slot,
+                            kind: SurfaceKind::Annotation {
+                                annot_index,
+                                annot_object: annot_ref,
+                                ap_path: vec![key.to_string()],
+                            },
+                            object: obj_ref,
+                            matrix: aa,
+                            bbox,
+                            stream: ap_stream,
+                        });
+                        ap_slot += 1;
+                    },
+                    Object::Dictionary(subdict) => {
+                        let mut names: Vec<_> = subdict.keys().cloned().collect();
+                        names.sort_unstable();
+                        for state_name in names {
+                            let Some(state_entry) = subdict.get(&state_name) else { continue };
+                            let (st_val, st_ref) = resolve(self.document, state_entry)?;
+                            if let Object::Stream { dict, .. } = &st_val {
+                                let form_resources = self::resources(self.document, dict)?;
+                                let matrix = form_matrix(self.document, dict)?;
+                                let bbox = rect_entry(self.document, dict, "BBox")?;
+                                let aa = ap_matrix(matrix, bbox, rect);
+                                let ap_stream = self.form(st_val.clone(), st_ref, form_resources.as_ref(), None, 0)?;
+                                stream.forms.push(FormInvocation {
+                                    operator_index: stream.operators.len() + ap_slot,
+                                    kind: SurfaceKind::Annotation {
+                                        annot_index,
+                                        annot_object: annot_ref,
+                                        ap_path: vec![key.to_string(), state_name],
+                                    },
+                                    object: st_ref,
+                                    matrix: aa,
+                                    bbox,
+                                    stream: ap_stream,
+                                });
+                                ap_slot += 1;
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+        Ok(())
     }
 
     fn append_stream(
@@ -198,11 +379,14 @@ impl Reader<'_> {
         bytes: Vec<u8>,
         parts: Vec<ContentPart>,
         resources: &Dictionary,
+        inherited_type3: Option<Type3Context>,
     ) -> Result<ContentStream> {
         let mut cursor = Cursor::new(&bytes);
         let mut operators = Vec::new();
         let mut forms = Vec::new();
         let mut balance = Balance::default();
+        let mut active_type3 = inherited_type3;
+        let mut type3_stack: Vec<Option<Type3Context>> = Vec::new();
         loop {
             cursor.trivia();
             let start = cursor.pos;
@@ -218,13 +402,22 @@ impl Reader<'_> {
                 return Err(error(start, "content operator cap reached"));
             }
             balance.apply(name, start)?;
+            let op_index = operators.len();
             let (operator, inline_image) = if name == "BI" {
                 let (operator, ranges) = self.inline_image(&mut cursor, start, resources)?;
                 (operator, Some(ranges))
             } else {
                 let operator = build_operator(name, operands);
-                if let Some((object, matrix, stream)) = self.validate_resource(&operator, resources, start)? {
-                    forms.push(FormInvocation { operator_index: operators.len(), object, matrix, stream });
+                match &operator {
+                    Operator::SaveState => type3_stack.push(active_type3.clone()),
+                    Operator::RestoreState => active_type3 = type3_stack.pop().flatten(),
+                    _ => {},
+                }
+                if let Some(invocation) = self.validate_resource(&operator, resources, &mut active_type3, op_index, start)? {
+                    forms.push(invocation);
+                }
+                if let Some(t3) = &active_type3 {
+                    self.char_procs(&operator, t3, resources, op_index, start, &mut forms)?;
                 }
                 (operator, None)
             };
@@ -241,17 +434,129 @@ impl Reader<'_> {
         Ok(ContentStream { bytes, parts, operators, forms, resources: resources.clone(), bytes_consumed })
     }
 
+    fn char_procs(
+        &mut self,
+        operator: &Operator,
+        t3: &Type3Context,
+        parent_resources: &Dictionary,
+        op_index: usize,
+        offset: usize,
+        forms: &mut Vec<FormInvocation>,
+    ) -> Result<()> {
+        let mut glyph_index = 0usize;
+        let mut visit_bytes = |string_idx: usize, bytes: &[u8]| -> Result<()> {
+            for (byte_off, &byte) in bytes.iter().enumerate() {
+                let idx = glyph_index;
+                glyph_index += 1;
+                let Some(glyph_name) = t3.glyph_name(byte) else { continue };
+                let Some(proc_entry) = t3.char_procs.get(glyph_name) else { continue };
+                let (proc_val, proc_ref) = resolve(self.document, proc_entry)
+                    .map_err(|err| error(offset, err.to_string()))?;
+                if matches!(proc_val, Object::Stream { .. }) {
+                    let cp_resources = t3.resources.as_ref().unwrap_or(parent_resources);
+                    let cp_stream = self.form(proc_val, proc_ref, Some(cp_resources), None, offset)?;
+                    forms.push(FormInvocation {
+                        operator_index: op_index,
+                        kind: SurfaceKind::CharProc {
+                            glyph_index: idx,
+                            string: string_idx,
+                            offset: byte_off,
+                            font_object: t3.font_object,
+                            font_resource: t3.font_resource.clone(),
+                            glyph_name: glyph_name.to_string(),
+                        },
+                        object: proc_ref,
+                        matrix: Matrix::identity(),
+                        bbox: None,
+                        stream: cp_stream,
+                    });
+                }
+            }
+            Ok(())
+        };
+        match operator {
+            Operator::Tj { text } | Operator::Quote { text } | Operator::DoubleQuote { text, .. } => {
+                visit_bytes(0, text)?;
+            },
+            Operator::TJ { array } => {
+                for (element, item) in array.iter().enumerate() {
+                    if let crate::content::TextElement::String(text) = item {
+                        visit_bytes(element, text)?;
+                    }
+                }
+            },
+            _ => {},
+        }
+        Ok(())
+    }
+
+    fn load_type3_context(
+        &self,
+        font_dict: &Dictionary,
+        font_object: Option<ObjectRef>,
+        font_resource: Option<String>,
+    ) -> Result<Option<Type3Context>> {
+        if font_dict.get("Subtype").and_then(Object::as_name) != Some("Type3") {
+            return Ok(None);
+        }
+        let Some(cp_obj) = font_dict.get("CharProcs") else { return Ok(None) };
+        let Object::Dictionary(char_procs) = resolve(self.document, cp_obj)?.0 else {
+            return Ok(None);
+        };
+        let font_resources = self::resources(self.document, font_dict)?;
+        let mut base_encoding = "StandardEncoding".to_string();
+        let mut differences = HashMap::new();
+        if let Some(enc_obj) = font_dict.get("Encoding") {
+            match resolve(self.document, enc_obj)?.0 {
+                Object::Name(name) => base_encoding = name,
+                Object::Dictionary(enc_dict) => {
+                    if let Some(base) = enc_dict.get("BaseEncoding").and_then(Object::as_name) {
+                        base_encoding = base.to_string();
+                    }
+                    if let Some(diff_obj) = enc_dict.get("Differences") {
+                        if let Object::Array(items) = resolve(self.document, diff_obj)?.0 {
+                            let mut code = 0u32;
+                            for item in &items {
+                                match resolve(self.document, item)?.0 {
+                                    Object::Integer(n) if (0..=255).contains(&n) => code = n as u32,
+                                    Object::Name(name) if code <= 255 => {
+                                        differences.insert(code as u8, name);
+                                        code += 1;
+                                    },
+                                    _ => {},
+                                }
+                            }
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+        Ok(Some(Type3Context {
+            font_object,
+            font_resource,
+            resources: font_resources,
+            char_procs,
+            base_encoding,
+            differences,
+        }))
+    }
+
     fn validate_resource(
         &mut self,
         operator: &Operator,
         resources: &Dictionary,
+        active_type3: &mut Option<Type3Context>,
+        operator_index: usize,
         offset: usize,
-    ) -> Result<Option<(Option<ObjectRef>, Matrix, ContentStream)>> {
+    ) -> Result<Option<FormInvocation>> {
         let (category, name) = match operator {
             Operator::Do { name } => ("XObject", name.as_str()),
             Operator::Tf { font, .. } => ("Font", font.as_str()),
             Operator::SetExtGState { dict_name } => ("ExtGState", dict_name.as_str()),
             Operator::PaintShading { name } => ("Shading", name.as_str()),
+            Operator::SetFillColorN { name: Some(name), .. }
+            | Operator::SetStrokeColorN { name: Some(name), .. } => ("Pattern", name.as_str()),
             _ => return Ok(None),
         };
         let (value, reference) = named_resource(self.document, resources, category, name)
@@ -264,14 +569,93 @@ impl Reader<'_> {
                     Some("Form") => {
                         let form_resources = self::resources(self.document, dict)?;
                         let matrix = form_matrix(self.document, dict).map_err(|err| error(offset, err.to_string()))?;
-                        let stream = self.form(value.clone(), reference, form_resources.as_ref(), offset)?;
-                        Ok(Some((reference, matrix, stream)))
+                        let bbox = rect_entry(self.document, dict, "BBox").map_err(|err| error(offset, err.to_string()))?;
+                        let stream = self.form(value.clone(), reference, form_resources.as_ref(), active_type3.clone(), offset)?;
+                        Ok(Some(FormInvocation {
+                            operator_index,
+                            kind: SurfaceKind::Form,
+                            object: reference,
+                            matrix,
+                            bbox,
+                            stream,
+                        }))
                     },
                     _ => Err(error(offset, format!("unsupported subtype for XObject /{name}"))),
                 }
             },
-            ("Shading", Object::Dictionary(_) | Object::Stream { .. })
-            | ("Font" | "ExtGState", Object::Dictionary(_)) => Ok(None),
+            ("Pattern", Object::Stream { dict, .. }) => {
+                let ptype = dict.get("PatternType")
+                    .map(|v| resolve(self.document, v))
+                    .transpose()
+                    .map_err(|err| error(offset, err.to_string()))?
+                    .and_then(|(v, _)| v.as_integer());
+                if ptype != Some(1) {
+                    return Err(error(offset, format!("unsupported /Pattern stream /{name}")));
+                }
+                let pat_resources = self::resources(self.document, dict)?;
+                let matrix = form_matrix(self.document, dict).map_err(|err| error(offset, err.to_string()))?;
+                let bbox = rect_entry(self.document, dict, "BBox").map_err(|err| error(offset, err.to_string()))?;
+                let stream = self.form(value.clone(), reference, pat_resources.as_ref(), None, offset)?;
+                let stroke = matches!(operator, Operator::SetStrokeColorN { .. });
+                Ok(Some(FormInvocation {
+                    operator_index,
+                    kind: SurfaceKind::Pattern { stroke },
+                    object: reference,
+                    matrix,
+                    bbox,
+                    stream,
+                }))
+            },
+            ("Pattern", Object::Dictionary(_)) => Ok(None),
+            ("Font", Object::Dictionary(font_dict)) => {
+                *active_type3 = self.load_type3_context(font_dict, reference, Some(name.to_string()))
+                    .map_err(|err| error(offset, err.to_string()))?;
+                Ok(None)
+            },
+            ("ExtGState", Object::Dictionary(gs_dict)) => {
+                if let Some(font_entry) = gs_dict.get("Font") {
+                    if let Object::Array(items) = resolve(self.document, font_entry)
+                        .map_err(|err| error(offset, err.to_string()))?.0
+                    {
+                        if let Some(first) = items.first() {
+                            let (fval, fref) = resolve(self.document, first)
+                                .map_err(|err| error(offset, err.to_string()))?;
+                            if let Some(fdict) = fval.as_dict() {
+                                *active_type3 = self.load_type3_context(fdict, fref, None)
+                                    .map_err(|err| error(offset, err.to_string()))?;
+                            }
+                        }
+                    }
+                }
+                if let Some(smask_entry) = gs_dict.get("SMask") {
+                    let (smask_val, _) = resolve(self.document, smask_entry)
+                        .map_err(|err| error(offset, err.to_string()))?;
+                    if let Some(smask_dict) = smask_val.as_dict() {
+                        if let Some(g_entry) = smask_dict.get("G") {
+                            let (g_val, g_ref) = resolve(self.document, g_entry)
+                                .map_err(|err| error(offset, err.to_string()))?;
+                            if let Object::Stream { dict: g_dict, .. } = &g_val {
+                                let g_resources = self::resources(self.document, g_dict)?;
+                                let matrix = form_matrix(self.document, g_dict)
+                                    .map_err(|err| error(offset, err.to_string()))?;
+                                let bbox = rect_entry(self.document, g_dict, "BBox")
+                                    .map_err(|err| error(offset, err.to_string()))?;
+                                let stream = self.form(g_val.clone(), g_ref, g_resources.as_ref(), None, offset)?;
+                                return Ok(Some(FormInvocation {
+                                    operator_index,
+                                    kind: SurfaceKind::SoftMask { gs_name: name.to_string() },
+                                    object: g_ref,
+                                    matrix,
+                                    bbox,
+                                    stream,
+                                }));
+                            }
+                        }
+                    }
+                }
+                Ok(None)
+            },
+            ("Shading", Object::Dictionary(_) | Object::Stream { .. }) => Ok(None),
             _ => Err(error(offset, format!("invalid /{category} resource /{name}"))),
         }
     }
@@ -281,6 +665,7 @@ impl Reader<'_> {
         value: Object,
         reference: Option<ObjectRef>,
         resources: Option<&Dictionary>,
+        inherited_type3: Option<Type3Context>,
         offset: usize,
     ) -> Result<ContentStream> {
         if reference.is_some() && self.active_forms.contains(&reference) {
@@ -293,7 +678,7 @@ impl Reader<'_> {
         let mut bytes = Vec::new();
         let mut parts = Vec::new();
         let result = self.append_stream(&mut bytes, &mut parts, value, reference)
-            .and_then(|()| self.parse(bytes, parts, resources.unwrap_or(self.page_resources)));
+            .and_then(|()| self.parse(bytes, parts, resources.unwrap_or(self.page_resources), inherited_type3));
         self.active_forms.pop();
         result.map_err(|err| error(offset, format!("Form {reference:?}: {err}")))
     }
@@ -395,7 +780,7 @@ impl Balance {
     }
 }
 
-pub(super) fn decode(document: &PdfDocument, stream: Object, reference: Option<ObjectRef>) -> Result<Vec<u8>> {
+pub(crate) fn decode(document: &PdfDocument, stream: Object, reference: Option<ObjectRef>) -> Result<Vec<u8>> {
     let Object::Stream { dict, data } = &stream else {
         return Err(decode_error("expected a PDF content stream"));
     };
@@ -444,7 +829,7 @@ fn resolve_filter_entry(document: &PdfDocument, value: &Object) -> Result<Object
     }
 }
 
-pub(super) fn resolve(document: &PdfDocument, value: &Object) -> Result<(Object, Option<ObjectRef>)> {
+pub(crate) fn resolve(document: &PdfDocument, value: &Object) -> Result<(Object, Option<ObjectRef>)> {
     resolve_with(document, value, load_reference)
 }
 
@@ -519,7 +904,7 @@ fn dictionary<'a>(value: &'a Object, context: &str) -> Result<&'a Dictionary> {
     }
 }
 
-pub(super) fn resources(document: &PdfDocument, owner: &Dictionary) -> Result<Option<Dictionary>> {
+pub(crate) fn resources(document: &PdfDocument, owner: &Dictionary) -> Result<Option<Dictionary>> {
     match owner.get("Resources") {
         None => Ok(None),
         Some(value) => match resolve(document, value)?.0 {
@@ -527,6 +912,61 @@ pub(super) fn resources(document: &PdfDocument, owner: &Dictionary) -> Result<Op
             Object::Dictionary(dict) => Ok(Some(dict)),
             _ => Err(Error::InvalidPdf("expected a /Resources dictionary".into())),
         },
+    }
+}
+
+fn rect_entry(document: &PdfDocument, dict: &Dictionary, key: &str) -> Result<Option<[f32; 4]>> {
+    let Some(value) = dict.get(key) else {
+        return Ok(None);
+    };
+    let invalid = || Error::InvalidPdf(format!("/{key} must be an array of four finite numbers"));
+    let items = match resolve(document, value)?.0 {
+        Object::Array(items) if items.len() == 4 => items,
+        _ => return Err(invalid()),
+    };
+    let mut numbers = [0.0f32; 4];
+    for (slot, item) in numbers.iter_mut().zip(&items) {
+        let n = match resolve(document, item)?.0 {
+            Object::Integer(n) => n as f32,
+            Object::Real(n) => n as f32,
+            _ => return Err(invalid()),
+        };
+        if !n.is_finite() {
+            return Err(invalid());
+        }
+        *slot = n;
+    }
+    Ok(Some([
+        numbers[0].min(numbers[2]),
+        numbers[1].min(numbers[3]),
+        numbers[0].max(numbers[2]),
+        numbers[1].max(numbers[3]),
+    ]))
+}
+
+/// ISO 32000-1 §12.5.5: map appearance space through `Matrix` and fit the
+/// transformed `BBox` to the annotation's `Rect`.
+fn ap_matrix(matrix: Matrix, bbox: Option<[f32; 4]>, rect: Option<[f32; 4]>) -> Matrix {
+    let (Some([bx0, by0, bx1, by1]), Some([rx0, ry0, rx1, ry1])) = (bbox, rect) else {
+        return matrix;
+    };
+    let corners = [
+        matrix.transform_point(bx0, by0),
+        matrix.transform_point(bx1, by0),
+        matrix.transform_point(bx1, by1),
+        matrix.transform_point(bx0, by1),
+    ];
+    let tx0 = corners.iter().map(|p| p.x).fold(f32::INFINITY, f32::min);
+    let ty0 = corners.iter().map(|p| p.y).fold(f32::INFINITY, f32::min);
+    let tx1 = corners.iter().map(|p| p.x).fold(f32::NEG_INFINITY, f32::max);
+    let ty1 = corners.iter().map(|p| p.y).fold(f32::NEG_INFINITY, f32::max);
+    let (tw, th, rw, rh) = (tx1 - tx0, ty1 - ty0, rx1 - rx0, ry1 - ry0);
+    if tw > 1e-6 && th > 1e-6 && rw > 1e-6 && rh > 1e-6 {
+        let (sx, sy) = (rw / tw, rh / th);
+        let fit = Matrix { a: sx, b: 0.0, c: 0.0, d: sy, e: rx0 - tx0 * sx, f: ry0 - ty0 * sy };
+        matrix.multiply(&fit)
+    } else {
+        matrix
     }
 }
 
@@ -551,7 +991,7 @@ fn form_matrix(document: &PdfDocument, form: &Dictionary) -> Result<Matrix> {
     Ok(Matrix { a, b, c, d, e, f })
 }
 
-pub(super) fn named_resource(
+pub(crate) fn named_resource(
     document: &PdfDocument,
     resources: &Dictionary,
     category: &str,

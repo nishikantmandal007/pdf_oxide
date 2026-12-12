@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use super::geometry::{PageGeometry, Quad};
 use super::cmap::{self, CMap};
 use super::standard_fonts;
-use super::stream::{named_resource, resolve, ContentStream, PageContent};
+use super::stream::{named_resource, resolve, ContentStream, FormInvocation, PageContent, SurfaceKind};
 use crate::content::{Matrix, Operator, TextElement};
 use crate::fonts::FontInfo;
 use crate::geometry::Point;
@@ -130,6 +130,8 @@ pub struct GlyphRecord {
     pub advance: f32,
     /// Vertical em size in Maya page space after every transform.
     pub effective_size: f32,
+    /// Whether any portion of the glyph survives active Form/surface `/BBox` clips (§8.10.1).
+    pub visible: bool,
 }
 
 impl GlyphRecord {
@@ -211,12 +213,21 @@ impl Default for TextState {
     }
 }
 
+#[derive(Clone, Copy)]
+enum ClipRect {
+    /// Non-empty convex clip quad in Maya page space, oriented counter-clockwise.
+    Quad([Point; 4]),
+    /// Zero-area clip (empty `/BBox` or singular transform) — hides all glyphs.
+    Empty,
+}
+
 #[derive(Clone)]
 struct GraphicsState {
     ctm: Matrix,
     fill: Arc<Color>,
     stroke: Arc<Color>,
     text: TextState,
+    clips: Vec<ClipRect>,
 }
 
 impl Default for GraphicsState {
@@ -226,6 +237,7 @@ impl Default for GraphicsState {
             fill: Arc::new(Color::initial("DeviceGray")),
             stroke: Arc::new(Color::initial("DeviceGray")),
             text: TextState::default(),
+            clips: Vec::new(),
         }
     }
 }
@@ -281,13 +293,34 @@ struct Walker<'a> {
 }
 
 impl Walker<'_> {
+    fn invoke_surface(&mut self, invocation: &FormInvocation, mut inner: GraphicsState) -> Result<()> {
+        if let Some(bbox) = invocation.bbox {
+            inner.clips.push(clip_from_bbox(&inner.ctm, &self.geometry.user_to_page, bbox));
+        }
+        let outer = (self.path.clone(), self.forms.clone());
+        self.path = Arc::from(invocation.child_path(&outer.0));
+        self.forms = outer.1.iter().copied().chain([invocation.object]).collect();
+        let result = self.stream(&invocation.stream, inner);
+        (self.path, self.forms) = outer;
+        result
+    }
+
     fn stream(&mut self, stream: &ContentStream, entry: GraphicsState) -> Result<()> {
+        let entry_ctm = entry.ctm;
         let mut state = entry;
         let mut saved: Vec<GraphicsState> = Vec::new();
-        let forms: HashMap<usize, usize> =
-            stream.forms.iter().enumerate().map(|(i, form)| (form.operator_index, i)).collect();
+        let mut op_surfaces: HashMap<usize, Vec<usize>> = HashMap::new();
+        let mut annotations: Vec<usize> = Vec::new();
+        for (i, inv) in stream.forms.iter().enumerate() {
+            if matches!(inv.kind, SurfaceKind::Annotation { .. }) {
+                annotations.push(i);
+            } else {
+                op_surfaces.entry(inv.operator_index).or_default().push(i);
+            }
+        }
         for (index, spanned) in stream.operators.iter().enumerate() {
             let text = &mut state.text;
+            let surfaces = op_surfaces.get(&index).map(Vec::as_slice).unwrap_or_default();
             match &spanned.operator {
                 Operator::SaveState => saved.push(state.clone()),
                 Operator::RestoreState => {
@@ -316,6 +349,17 @@ impl Walker<'_> {
                         text.font = Some((None, object, font));
                         text.font_size = size;
                     }
+                    for &sidx in surfaces {
+                        let invocation = &stream.forms[sidx];
+                        if matches!(invocation.kind, SurfaceKind::SoftMask { .. }) {
+                            let inner = GraphicsState {
+                                ctm: invocation.matrix.multiply(&state.ctm),
+                                clips: state.clips.clone(),
+                                ..GraphicsState::default()
+                            };
+                            self.invoke_surface(invocation, inner)?;
+                        }
+                    }
                 },
                 Operator::Tf { font, size } => {
                     let (object, info) = self.font(&stream.resources, font)?;
@@ -333,22 +377,24 @@ impl Walker<'_> {
                 },
                 Operator::TStar => next_line(text),
                 Operator::Tj { text: bytes } => {
-                    self.show(&mut state, index, 0, bytes)?;
+                    self.show(&mut state, index, 0, bytes, stream, surfaces)?;
                 },
                 Operator::Quote { text: bytes } => {
                     next_line(&mut state.text);
-                    self.show(&mut state, index, 0, bytes)?;
+                    self.show(&mut state, index, 0, bytes, stream, surfaces)?;
                 },
                 Operator::DoubleQuote { word_space, char_space, text: bytes } => {
                     state.text.word_spacing = *word_space;
                     state.text.character_spacing = *char_space;
                     next_line(&mut state.text);
-                    self.show(&mut state, index, 0, bytes)?;
+                    self.show(&mut state, index, 0, bytes, stream, surfaces)?;
                 },
                 Operator::TJ { array } => {
                     for (element, item) in array.iter().enumerate() {
                         match item {
-                            TextElement::String(bytes) => self.show(&mut state, index, element, bytes)?,
+                            TextElement::String(bytes) => {
+                                self.show(&mut state, index, element, bytes, stream, surfaces)?;
+                            },
                             TextElement::Offset(amount) => {
                                 let text = &mut state.text;
                                 let vertical = text.font.as_ref().is_some_and(|(_, _, font)| font.vertical());
@@ -373,8 +419,22 @@ impl Walker<'_> {
                     state.fill = Arc::new(Color { space: "DeviceCMYK".into(), components: vec![*c, *m, *y, *k] });
                 },
                 Operator::SetFillColorSpace { name } => state.fill = Arc::new(Color::initial(name)),
-                Operator::SetFillColor { components } | Operator::SetFillColorN { components, .. } => {
+                Operator::SetFillColor { components } => {
                     Arc::make_mut(&mut state.fill).components = components.clone();
+                },
+                Operator::SetFillColorN { components, .. } => {
+                    Arc::make_mut(&mut state.fill).components = components.clone();
+                    for &sidx in surfaces {
+                        let invocation = &stream.forms[sidx];
+                        if matches!(invocation.kind, SurfaceKind::Pattern { .. }) {
+                            let inner = GraphicsState {
+                                ctm: invocation.matrix.multiply(&entry_ctm),
+                                clips: state.clips.clone(),
+                                ..GraphicsState::default()
+                            };
+                            self.invoke_surface(invocation, inner)?;
+                        }
+                    }
                 },
                 Operator::SetStrokeGray { gray } => {
                     state.stroke = Arc::new(Color { space: "DeviceGray".into(), components: vec![*gray] });
@@ -386,26 +446,45 @@ impl Walker<'_> {
                     state.stroke = Arc::new(Color { space: "DeviceCMYK".into(), components: vec![*c, *m, *y, *k] });
                 },
                 Operator::SetStrokeColorSpace { name } => state.stroke = Arc::new(Color::initial(name)),
-                Operator::SetStrokeColor { components } | Operator::SetStrokeColorN { components, .. } => {
+                Operator::SetStrokeColor { components } => {
                     Arc::make_mut(&mut state.stroke).components = components.clone();
                 },
+                Operator::SetStrokeColorN { components, .. } => {
+                    Arc::make_mut(&mut state.stroke).components = components.clone();
+                    for &sidx in surfaces {
+                        let invocation = &stream.forms[sidx];
+                        if matches!(invocation.kind, SurfaceKind::Pattern { .. }) {
+                            let inner = GraphicsState {
+                                ctm: invocation.matrix.multiply(&entry_ctm),
+                                clips: state.clips.clone(),
+                                ..GraphicsState::default()
+                            };
+                            self.invoke_surface(invocation, inner)?;
+                        }
+                    }
+                },
                 Operator::Do { .. } => {
-                    if let Some(&form) = forms.get(&index) {
-                        let invocation = &stream.forms[form];
-                        let mut inner = state.clone();
-                        inner.ctm = invocation.matrix.multiply(&state.ctm);
-                        inner.text.matrix = Matrix::identity();
-                        inner.text.line = Matrix::identity();
-                        let outer = (self.path.clone(), self.forms.clone());
-                        self.path = outer.0.iter().copied().chain([index]).collect();
-                        self.forms = outer.1.iter().copied().chain([invocation.object]).collect();
-                        let result = self.stream(&invocation.stream, inner);
-                        (self.path, self.forms) = outer;
-                        result?;
+                    for &sidx in surfaces {
+                        let invocation = &stream.forms[sidx];
+                        if matches!(invocation.kind, SurfaceKind::Form) {
+                            let mut inner = state.clone();
+                            inner.ctm = invocation.matrix.multiply(&state.ctm);
+                            inner.text.matrix = Matrix::identity();
+                            inner.text.line = Matrix::identity();
+                            self.invoke_surface(invocation, inner)?;
+                        }
                     }
                 },
                 _ => {},
             }
+        }
+        for ann_idx in annotations {
+            let invocation = &stream.forms[ann_idx];
+            let inner = GraphicsState {
+                ctm: invocation.matrix,
+                ..GraphicsState::default()
+            };
+            self.invoke_surface(invocation, inner)?;
         }
         Ok(())
     }
@@ -535,13 +614,25 @@ impl Walker<'_> {
         Ok(Metrics::Standard { font, base })
     }
 
-    fn show(&mut self, state: &mut GraphicsState, operator: usize, string: usize, bytes: &[u8]) -> Result<()> {
+    fn show(
+        &mut self,
+        state: &mut GraphicsState,
+        operator: usize,
+        string: usize,
+        bytes: &[u8],
+        stream: &ContentStream,
+        surfaces: &[usize],
+    ) -> Result<()> {
         let text = &state.text;
         let (resource, object, font) = text.font.clone()
             .ok_or_else(|| Error::InvalidPdf("text shown before Tf".into()))?;
         let info = &font.info;
         let cmap = match &font.metrics {
             Metrics::Composite(cmap) => Some(cmap.clone()),
+            _ => None,
+        };
+        let type3_matrix = match &font.metrics {
+            Metrics::Type3 { matrix, .. } => Some(*matrix),
             _ => None,
         };
         let vertical = cmap.as_ref().is_some_and(|cmap| cmap.wmode == 1);
@@ -609,6 +700,8 @@ impl Walker<'_> {
                 let user = outline.transform_point(x, y);
                 to_page.transform_point(user.x, user.y)
             };
+            let raw_quad = corners.map(|(x, y)| glyph_corner(x, y));
+            let (visible, quad) = clip_quad(raw_quad, &state.clips);
             let unicode = self.unicode.entry((Arc::as_ptr(&font) as usize, code, len))
                 .or_insert_with(|| (font.clone(), Arc::from(unicode(&font, cmap.as_deref(), code, cid, &bytes[offset..offset + len]))))
                 .1
@@ -637,10 +730,29 @@ impl Walker<'_> {
                 descent,
                 rendering_matrix: rendering,
                 origin,
-                quad: corners.map(|(x, y)| glyph_corner(x, y)),
+                quad,
                 advance,
                 effective_size: distance(origin, em),
+                visible,
             });
+            if let Some(font_matrix) = type3_matrix {
+                for &sidx in surfaces {
+                    let invocation = &stream.forms[sidx];
+                    if matches!(
+                        invocation.kind,
+                        SurfaceKind::CharProc { string: s, offset: o, .. } if s == string && o == offset
+                    ) {
+                        let inner = GraphicsState {
+                            ctm: font_matrix.multiply(&rendering),
+                            fill: state.fill.clone(),
+                            stroke: state.stroke.clone(),
+                            clips: state.clips.clone(),
+                            text: TextState::default(),
+                        };
+                        self.invoke_surface(invocation, inner)?;
+                    }
+                }
+            }
             matrix = next;
             offset += len;
         }
@@ -769,4 +881,147 @@ fn resource_name(resource: &Option<Arc<str>>) -> &str {
 
 fn distance(a: Point, b: Point) -> f32 {
     ((a.x - b.x).powi(2) + (a.y - b.y).powi(2)).sqrt()
+}
+
+fn clip_from_bbox(ctm: &Matrix, user_to_page: &Matrix, [x0, y0, x1, y1]: [f32; 4]) -> ClipRect {
+    let to_page = ctm.multiply(user_to_page);
+    let mut quad = [
+        to_page.transform_point(x0, y0),
+        to_page.transform_point(x1, y0),
+        to_page.transform_point(x1, y1),
+        to_page.transform_point(x0, y1),
+    ];
+    let area2 = signed_area2(&quad);
+    if !area2.is_finite() || area2.abs() <= 1e-6 {
+        return ClipRect::Empty;
+    }
+    if area2 < 0.0 {
+        quad = [quad[0], quad[3], quad[2], quad[1]];
+    }
+    ClipRect::Quad(quad)
+}
+
+fn signed_area2(poly: &[Point]) -> f32 {
+    if poly.len() < 3 {
+        return 0.0;
+    }
+    let mut sum = 0.0f64;
+    for i in 0..poly.len() {
+        let a = poly[i];
+        let b = poly[(i + 1) % poly.len()];
+        sum += f64::from(a.x) * f64::from(b.y) - f64::from(b.x) * f64::from(a.y);
+    }
+    sum as f32
+}
+
+fn cross(a: Point, b: Point, p: Point) -> f64 {
+    (f64::from(b.x) - f64::from(a.x)) * (f64::from(p.y) - f64::from(a.y))
+        - (f64::from(b.y) - f64::from(a.y)) * (f64::from(p.x) - f64::from(a.x))
+}
+
+fn point_in_clip(p: Point, clip: &[Point; 4]) -> bool {
+    for i in 0..4 {
+        if cross(clip[i], clip[(i + 1) % 4], p) < -1e-4 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Clip a glyph quad against all active Form/surface `/BBox` clips (ISO 32000-1 §8.10.1).
+/// Returns `(visible, clipped_quad)`.
+fn clip_quad(quad: Quad, clips: &[ClipRect]) -> (bool, Quad) {
+    if clips.is_empty() {
+        return (true, quad);
+    }
+    if clips.iter().any(|c| matches!(c, ClipRect::Empty)) {
+        return (false, quad);
+    }
+    let raw_area = signed_area2(&quad).abs() * 0.5;
+    if raw_area <= 1e-6 {
+        let mid = Point {
+            x: (quad[0].x + quad[1].x + quad[2].x + quad[3].x) * 0.25,
+            y: (quad[0].y + quad[1].y + quad[2].y + quad[3].y) * 0.25,
+        };
+        let inside = clips.iter().all(|c| match c {
+            ClipRect::Quad(clip) => quad.iter().any(|&p| point_in_clip(p, clip)) || point_in_clip(mid, clip),
+            ClipRect::Empty => false,
+        });
+        return (inside, quad);
+    }
+
+    let mut poly: Vec<Point> = quad.to_vec();
+    let mut was_clipped = false;
+    for clip in clips {
+        let ClipRect::Quad(edges) = clip else { return (false, quad) };
+        for i in 0..4 {
+            let a = edges[i];
+            let b = edges[(i + 1) % 4];
+            if poly.is_empty() {
+                return (false, quad);
+            }
+            let mut next = Vec::with_capacity(poly.len() + 1);
+            let mut prev = *poly.last().unwrap();
+            let mut prev_d = cross(a, b, prev);
+            let mut prev_in = prev_d >= -1e-5;
+            for &curr in &poly {
+                let curr_d = cross(a, b, curr);
+                let curr_in = curr_d >= -1e-5;
+                if !curr_in {
+                    was_clipped = true;
+                }
+                if curr_in != prev_in {
+                    let denom = prev_d - curr_d;
+                    if denom.abs() > 1e-12 {
+                        let t = (prev_d / denom).clamp(0.0, 1.0);
+                        next.push(Point {
+                            x: (f64::from(prev.x) + t * (f64::from(curr.x) - f64::from(prev.x))) as f32,
+                            y: (f64::from(prev.y) + t * (f64::from(curr.y) - f64::from(prev.y))) as f32,
+                        });
+                    }
+                }
+                if curr_in {
+                    next.push(curr);
+                }
+                prev = curr;
+                prev_d = curr_d;
+                prev_in = curr_in;
+            }
+            poly = next;
+        }
+    }
+
+    if poly.len() < 3 || signed_area2(&poly).abs() * 0.5 <= 1e-5 {
+        return (false, quad);
+    }
+    if !was_clipped {
+        return (true, quad);
+    }
+
+    // Re-express the clipped polygon as an oriented quad aligned with the glyph's axes.
+    let e1x = f64::from(quad[1].x) - f64::from(quad[0].x);
+    let e1y = f64::from(quad[1].y) - f64::from(quad[0].y);
+    let e2x = f64::from(quad[3].x) - f64::from(quad[0].x);
+    let e2y = f64::from(quad[3].y) - f64::from(quad[0].y);
+    let det = e1x * e2y - e1y * e2x;
+    if det.abs() <= 1e-12 {
+        return (true, quad);
+    }
+    let (mut u_min, mut u_max) = (f64::INFINITY, f64::NEG_INFINITY);
+    let (mut v_min, mut v_max) = (f64::INFINITY, f64::NEG_INFINITY);
+    for p in &poly {
+        let dx = f64::from(p.x) - f64::from(quad[0].x);
+        let dy = f64::from(p.y) - f64::from(quad[0].y);
+        let u = ((dx * e2y - dy * e2x) / det).clamp(0.0, 1.0);
+        let v = ((e1x * dy - e1y * dx) / det).clamp(0.0, 1.0);
+        u_min = u_min.min(u);
+        u_max = u_max.max(u);
+        v_min = v_min.min(v);
+        v_max = v_max.max(v);
+    }
+    let at = |u: f64, v: f64| Point {
+        x: (f64::from(quad[0].x) + u * e1x + v * e2x) as f32,
+        y: (f64::from(quad[0].y) + u * e1y + v * e2y) as f32,
+    };
+    (true, [at(u_min, v_min), at(u_max, v_min), at(u_max, v_max), at(u_min, v_max)])
 }

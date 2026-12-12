@@ -45,9 +45,17 @@ pub fn inject_unicode_cmap(
     font_bytes: &[u8],
     unicode_to_gid: &HashMap<u32, u16>,
 ) -> Option<Vec<u8>> {
-    if font_bytes.len() < 12 || unicode_to_gid.is_empty() {
+    if unicode_to_gid.is_empty() {
         return None;
     }
+    let cmap = build_format4_cmap(unicode_to_gid)?;
+    replace_sfnt_tables(font_bytes, HashMap::from([(TAG_CMAP, Some(cmap))]))
+}
+
+pub(crate) fn replace_sfnt_tables(
+    font_bytes: &[u8],
+    mut replacements: HashMap<u32, Option<Vec<u8>>>,
+) -> Option<Vec<u8>> {
     let sfnt_version = read_u32(font_bytes, 0)?;
     if sfnt_version != SFNT_TRUETYPE && sfnt_version != SFNT_OTTO {
         return None;
@@ -89,24 +97,36 @@ pub fn inject_unicode_cmap(
         });
     }
 
-    // Build the new cmap table bytes.
-    let new_cmap_bytes = build_format4_cmap(unicode_to_gid)?;
-
-    // Replace existing cmap, or insert a new entry preserving sort order.
-    let new_cmap_checksum = checksum_table(&new_cmap_bytes);
-    let cmap_idx = tables.iter().position(|t| t.tag == TAG_CMAP);
-    if let Some(idx) = cmap_idx {
-        tables[idx].length = new_cmap_bytes.len() as u32;
-        tables[idx].checksum = new_cmap_checksum;
-        tables[idx].data = new_cmap_bytes;
-    } else {
-        tables.push(TableEntry {
-            tag: TAG_CMAP,
-            checksum: new_cmap_checksum,
+    let mut kept_tables = Vec::with_capacity(tables.len() + replacements.len());
+    for mut table in tables {
+        match replacements.remove(&table.tag) {
+            Some(None) => continue,
+            Some(Some(data)) => {
+                table.length = u32::try_from(data.len()).ok()?;
+                table.checksum = checksum_table(&data);
+                table.data = data;
+            },
+            None => {},
+        }
+        if table.tag == TAG_HEAD && table.data.len() >= 12 {
+            write_u32(&mut table.data, 8, 0);
+            table.checksum = checksum_table(&table.data);
+        }
+        kept_tables.push(table);
+    }
+    for (tag, data) in replacements {
+        let Some(data) = data else { continue };
+        kept_tables.push(TableEntry {
+            tag,
+            length: u32::try_from(data.len()).ok()?,
+            checksum: checksum_table(&data),
             offset: 0,
-            length: new_cmap_bytes.len() as u32,
-            data: new_cmap_bytes,
+            data,
         });
+    }
+    let mut tables = kept_tables;
+    if tables.is_empty() {
+        return None;
     }
 
     // Tables in the directory are sorted by tag (per OpenType spec).
@@ -331,6 +351,15 @@ pub fn inject_hmtx(font_bytes: &[u8], widths_by_gid: &HashMap<u16, u16>) -> Opti
 /// format-4 subtable (Unicode BMP). The `unicode_to_gid` keys are
 /// filtered to the BMP (≤ 0xFFFF).
 fn build_format4_cmap(unicode_to_gid: &HashMap<u32, u16>) -> Option<Vec<u8>> {
+    if !unicode_to_gid.keys().any(|&cp| cp <= 0xFFFF) {
+        return None;
+    }
+    let mut buf = vec![0, 0, 0, 1, 0, 0, 0, 3, 0, 0, 0, 12];
+    buf.extend(format4_subtable(unicode_to_gid)?);
+    Some(buf)
+}
+
+pub(crate) fn format4_subtable(unicode_to_gid: &HashMap<u32, u16>) -> Option<Vec<u8>> {
     // Collect (cp, gid) pairs in ascending cp order. Filter out
     // codepoints outside BMP and duplicates.
     let mut pairs: Vec<(u16, u16)> = unicode_to_gid
@@ -343,9 +372,6 @@ fn build_format4_cmap(unicode_to_gid: &HashMap<u32, u16>) -> Option<Vec<u8>> {
             }
         })
         .collect();
-    if pairs.is_empty() {
-        return None;
-    }
     pairs.sort_by_key(|(cp, _)| *cp);
     pairs.dedup_by_key(|(cp, _)| *cp);
 
@@ -386,9 +412,9 @@ fn build_format4_cmap(unicode_to_gid: &HashMap<u32, u16>) -> Option<Vec<u8>> {
     }
 
     let seg_count = segs.len();
-    let seg_count_x2 = (seg_count as u16) * 2;
+    let seg_count_x2 = u16::try_from(seg_count.checked_mul(2)?).ok()?;
     let entry_selector = (seg_count as f64).log2().floor() as u16;
-    let search_range = (1u16 << entry_selector) * 2;
+    let search_range = (1u16 << entry_selector).checked_mul(2)?;
     let range_shift = seg_count_x2 - search_range;
 
     // Subtable size: 14-byte format-4 header (format, length, language,
@@ -404,21 +430,12 @@ fn build_format4_cmap(unicode_to_gid: &HashMap<u32, u16>) -> Option<Vec<u8>> {
     // the wrong glyph, producing the broken-lowercase glyphs in
     // PDF→DOCX→PDF round-trips of MicrosoftSansSerif-subset PDFs.)
     let subtable_size = 16 + 8 * seg_count;
-    let total_size = 4 /* cmap header */ + 8 /* one encoding record */ + subtable_size;
-    let mut buf = Vec::with_capacity(total_size);
-
-    // cmap header
-    write_be_u16(&mut buf, 0); // version
-    write_be_u16(&mut buf, 1); // numTables
-
-    // encoding record (Unicode BMP, platformID=0, encodingID=3)
-    write_be_u16(&mut buf, 0); // platformID
-    write_be_u16(&mut buf, 3); // encodingID
-    write_be_u32(&mut buf, 12); // offset to subtable
+    let length = u16::try_from(subtable_size).ok()?;
+    let mut buf = Vec::with_capacity(subtable_size);
 
     // format-4 subtable
     write_be_u16(&mut buf, 4); // format
-    write_be_u16(&mut buf, subtable_size as u16); // length
+    write_be_u16(&mut buf, length); // length
     write_be_u16(&mut buf, 0); // language (0 = "any")
     write_be_u16(&mut buf, seg_count_x2); // segCountX2
     write_be_u16(&mut buf, search_range);
@@ -477,10 +494,6 @@ fn write_be_u16(buf: &mut Vec<u8>, v: u16) {
     buf.extend_from_slice(&v.to_be_bytes());
 }
 
-fn write_be_u32(buf: &mut Vec<u8>, v: u32) {
-    buf.extend_from_slice(&v.to_be_bytes());
-}
-
 /// OpenType table checksum: sum of u32-aligned big-endian words. The
 /// table is implicitly zero-padded to a multiple of 4 bytes for the
 /// checksum (per spec §2.2, "Calculating Checksums").
@@ -524,7 +537,7 @@ mod tests {
         // own (no required tables) but a usable test scaffold for the
         // table-directory rewriting code paths.
         let mut buf = Vec::new();
-        write_be_u32(&mut buf, SFNT_OTTO);
+        buf.extend_from_slice(&SFNT_OTTO.to_be_bytes());
         write_be_u16(&mut buf, 0); // numTables
         write_be_u16(&mut buf, 0); // searchRange
         write_be_u16(&mut buf, 0); // entrySelector

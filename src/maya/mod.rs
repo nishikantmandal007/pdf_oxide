@@ -11,10 +11,11 @@ pub mod geometry;
 pub mod cmap;
 pub mod glyphs;
 mod redact;
-mod standard_fonts;
+pub(crate) mod standard_fonts;
 pub mod session;
 pub mod stream;
 
+pub use crate::redaction::font_scrub::{FontScrubFlag, RemovalReport};
 pub use session::MayaDocument;
 
 /// Version of the Maya-specific API.

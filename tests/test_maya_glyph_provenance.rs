@@ -462,3 +462,46 @@ fn test_embedded_cmap_names_are_not_trusted_as_unicode() {
     assert_eq!(shown[0].cid, 0x281);
     assert_ne!(&*shown[0].unicode, "\u{281}");
 }
+
+#[test]
+fn test_form_bbox_clips_visibility_and_quads() {
+    // Form /BBox [0 0 50 30] with /Matrix [2 0 0 2 100 200] maps to user space x in [100, 200], y in [200, 260].
+    // Inside form space (Helvetica 10pt, 'W' width = 9.44):
+    // - (A) at (5, 10): completely inside [0..50, 0..30] -> visible, unclipped.
+    // - (W) at (45, 10): x in [45, 54.44] -> partially inside -> visible, right edge clipped to user x = 200.
+    // - (Z) at (70, 10): x in [70, 76.11] -> completely outside -> visible = false.
+    let form = stream(
+        &format!("/Type /XObject /Subtype /Form /BBox [0 0 50 30] /Matrix [2 0 0 2 100 200] /Resources {HELVETICA}"),
+        b"BT /F1 10 Tf 5 10 Td (A) Tj 40 0 Td (W) Tj 25 0 Td (Z) Tj ET",
+    );
+    let doc = document("<< /XObject << /Fm 5 0 R >> >>", b"/Fm Do", &[form]);
+    let page_content = doc.page_content(0).unwrap();
+    assert_eq!(page_content.stream.forms[0].bbox, Some([0.0, 0.0, 50.0, 30.0]));
+
+    let shown = glyphs(&doc);
+    assert_eq!(text(&shown), "AWZ");
+    assert!(shown[0].visible);
+    assert!(close(shown[0].quad[0].x, 110.0) && close(shown[0].quad[1].x, 110.0 + 2.0 * 6.67));
+
+    assert!(shown[1].visible);
+    assert!(close(shown[1].quad[0].x, 190.0), "{:?}", shown[1].quad);
+    assert!(close(shown[1].quad[1].x, 200.0), "{:?}", shown[1].quad);
+    assert!(close(shown[1].quad[2].x, 200.0), "{:?}", shown[1].quad);
+
+    assert!(!shown[2].visible);
+
+    // Nested Form clip: outer BBox [0 0 30 30] further clips inner BBox [0 0 100 30].
+    let inner = stream(
+        &format!("/Type /XObject /Subtype /Form /BBox [0 0 100 30] /Resources {HELVETICA}"),
+        b"BT /F1 10 Tf 5 10 Td (A) Tj 40 0 Td (B) Tj ET",
+    );
+    let outer = stream(
+        "/Type /XObject /Subtype /Form /BBox [0 0 30 30] /Resources << /XObject << /In 5 0 R >> >>",
+        b"/In Do",
+    );
+    let nested = document("<< /XObject << /Out 6 0 R >> >>", b"/Out Do", &[inner, outer]);
+    let nested_glyphs = glyphs(&nested);
+    assert_eq!(text(&nested_glyphs), "AB");
+    assert!(nested_glyphs[0].visible);
+    assert!(!nested_glyphs[1].visible);
+}

@@ -8,6 +8,7 @@ use super::geometry::{PageGeometry, PageRect};
 use super::glyphs::{GlyphId, GlyphRecord};
 use super::stream::{PageContent, PageContentReport};
 use crate::editor::{DocumentEditor, SaveOptions};
+use crate::redaction::font_scrub::{FontUsage, RemovalReport};
 use std::collections::HashSet;
 
 // Match the core parser's search window for PDFs with a leading prefix.
@@ -162,7 +163,16 @@ impl MayaDocument {
     /// unchanged in text, font, size, colour and position. Any difference is
     /// an error and no bytes are returned. This session is not modified.
     pub fn remove_glyphs(&self, selection: &std::collections::BTreeMap<usize, Vec<GlyphId>>) -> Result<Vec<u8>> {
+        self.remove_glyphs_report(selection).map(|(bytes, _)| bytes)
+    }
+
+    /// Remove selected glyphs and report font data retained during scrubbing.
+    pub fn remove_glyphs_report(
+        &self,
+        selection: &std::collections::BTreeMap<usize, Vec<GlyphId>>,
+    ) -> Result<(Vec<u8>, RemovalReport)> {
         let pages = self.page_count()?;
+        let mut fonts = FontUsage::default();
         let mut uses = super::redact::FormUses::default();
         let mut contents = Vec::with_capacity(pages);
         for page in 0..pages {
@@ -182,13 +192,40 @@ impl MayaDocument {
                 return Err(Error::InvalidOperation(format!("page {page} has no glyph {unknown}")));
             }
             uses.count_affected(&content.stream, &removed);
+            if !removed.is_empty() {
+                fonts.touch(&self.document, page, &content.stream, &super::redact::touched_paths(&removed))?;
+            }
             removals.push((page, glyphs, removed));
         }
         let mut editor = DocumentEditor::from_bytes(self.document.source_bytes.clone())?;
         for (page, glyphs, removed) in &removals {
             super::redact::remove_from_page(&self.document, &mut editor, &mut uses, *page, &contents[*page].stream, glyphs, removed)?;
         }
-        let output = Self::from_bytes(editor.save_to_bytes_with_options(SaveOptions::full_rewrite())?)?;
+        let mut output = Self::from_bytes(editor.save_to_bytes_with_options(SaveOptions::full_rewrite())?)?;
+        let mut report = RemovalReport::default();
+        if !fonts.is_empty() {
+            for &(page, original, rewritten) in &uses.form_copies {
+                fonts.alias_form(&self.document, &output.document, page, original, rewritten)?;
+            }
+            for (page, _, removed) in &removals {
+                if !removed.is_empty() {
+                    fonts.alias_page(&self.document, &output.document, *page)?;
+                }
+            }
+            let mut streams = Vec::with_capacity(pages);
+            for page in 0..pages {
+                let stream = output.page_content(page)?.stream;
+                fonts.page(&output.document, page, &stream)?;
+                streams.push(stream);
+            }
+            fonts.side_content(&output.document, &streams)?;
+            let mut editor = DocumentEditor::from_bytes(output.document.source_bytes.clone())?;
+            let (changed, removal_report) = fonts.scrub(&output.document, &mut editor)?;
+            report = removal_report;
+            if changed {
+                output = Self::from_bytes(editor.save_to_bytes_with_options(SaveOptions::full_rewrite())?)?;
+            }
+        }
         if output.page_count()? != pages {
             return Err(Error::InvalidOperation("glyph removal changed the page count".into()));
         }
@@ -198,20 +235,40 @@ impl MayaDocument {
         }
         for (page, removed) in removed_on.into_iter().enumerate() {
             let before = self.page_glyphs(page)?;
-            let survivors = before.iter().filter(|glyph| removed.map_or(true, |removed| !removed.contains(&glyph.id)));
+            let mut removed_prefixes: HashSet<Vec<usize>> = HashSet::new();
+            if let Some(removed) = removed {
+                let mut ordinals: std::collections::HashMap<(Vec<usize>, usize), usize> = std::collections::HashMap::new();
+                for glyph in &before {
+                    let ord = ordinals.entry((glyph.id.path.to_vec(), glyph.id.operator)).or_default();
+                    let current = *ord;
+                    *ord += 1;
+                    if removed.contains(&glyph.id) {
+                        let mut prefix = glyph.id.path.to_vec();
+                        prefix.push(glyph.id.operator);
+                        prefix.push(current);
+                        removed_prefixes.insert(prefix);
+                    }
+                }
+            }
+            let is_removed = |glyph: &GlyphRecord| -> bool {
+                removed.is_some_and(|set| {
+                    set.contains(&glyph.id)
+                        || (!removed_prefixes.is_empty()
+                            && (2..=glyph.id.path.len()).any(|d| removed_prefixes.contains(&glyph.id.path[..d])))
+                })
+            };
+            let expected_survivors: Vec<&GlyphRecord> = before.iter().filter(|g| !is_removed(g)).collect();
             let actual = output.page_glyphs(page)?;
-            let mut count = 0;
-            for (expected, actual) in survivors.zip(&actual) {
-                count += 1;
+            if expected_survivors.len() != actual.len() {
+                return Err(Error::InvalidOperation(format!("glyph removal changed the glyph count on page {page}")));
+            }
+            for (expected, actual) in expected_survivors.into_iter().zip(&actual) {
                 if !unchanged(expected, actual) {
                     return Err(Error::InvalidOperation(format!("glyph removal changed glyph {} on page {page}", expected.id)));
                 }
             }
-            if count != actual.len() || before.len() - removed.map_or(0, HashSet::len) != count {
-                return Err(Error::InvalidOperation(format!("glyph removal changed the glyph count on page {page}")));
-            }
         }
-        Ok(output.document.source_bytes)
+        Ok((output.document.source_bytes, report))
     }
 
     /// Rewrite side content and return a garbage-collected PDF.
@@ -239,16 +296,24 @@ impl MayaDocument {
     }
 }
 
+fn same_base_font(a: &str, b: &str) -> bool {
+    a == b
+        || (crate::redaction::font_scrub::has_subset_prefix(a)
+            && crate::redaction::font_scrub::has_subset_prefix(b)
+            && a[7..] == b[7..])
+}
+
 /// Whether a surviving glyph is drawn exactly as before: same text, font,
 /// size, colours, text state and rendering matrix (origin within 0.01pt).
 fn unchanged(a: &GlyphRecord, b: &GlyphRecord) -> bool {
     let near = |x: f32, y: f32, tolerance: f32| (x - y).abs() <= tolerance;
     let (m, n) = (&a.rendering_matrix, &b.rendering_matrix);
     a.unicode == b.unicode
-        && a.base_font == b.base_font
+        && same_base_font(&a.base_font, &b.base_font)
         && a.fill == b.fill
         && a.stroke == b.stroke
         && a.render_mode == b.render_mode
+        && a.visible == b.visible
         && near(a.font_size, b.font_size, 1e-3)
         && near(a.horizontal_scaling, b.horizontal_scaling, 1e-4)
         && near(a.rise, b.rise, 1e-3)

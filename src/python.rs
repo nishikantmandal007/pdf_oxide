@@ -30,6 +30,26 @@ pub struct PyMayaDocument {
     inner: RustMayaDocument,
 }
 
+impl PyMayaDocument {
+    fn removal_ids(
+        &self,
+        selection: std::collections::BTreeMap<usize, Vec<PyRef<'_, PyGlyph>>>,
+    ) -> PyResult<std::collections::BTreeMap<usize, Vec<crate::maya::glyphs::GlyphId>>> {
+        let generation = self.inner.generation();
+        let mut ids = std::collections::BTreeMap::new();
+        for (page, glyphs) in selection {
+            if glyphs.iter().any(|glyph| glyph.instance != self.inner.instance() || glyph.generation != generation) {
+                return Err(PyValueError::new_err("glyphs come from another document or an earlier generation"));
+            }
+            if glyphs.iter().any(|glyph| glyph.page != page) {
+                return Err(PyValueError::new_err(format!("a glyph listed under page {page} comes from another page")));
+            }
+            ids.insert(page, glyphs.iter().map(|glyph| glyph.glyph.id.clone()).collect());
+        }
+        Ok(ids)
+    }
+}
+
 #[pymethods]
 impl PyMayaDocument {
     #[new]
@@ -121,19 +141,27 @@ impl PyMayaDocument {
         py: Python<'py>,
         selection: std::collections::BTreeMap<usize, Vec<PyRef<'py, PyGlyph>>>,
     ) -> PyResult<Bound<'py, PyBytes>> {
-        let generation = self.inner.generation();
-        let mut ids = std::collections::BTreeMap::new();
-        for (page, glyphs) in selection {
-            if glyphs.iter().any(|glyph| glyph.instance != self.inner.instance() || glyph.generation != generation) {
-                return Err(PyValueError::new_err("glyphs come from another document or an earlier generation"));
-            }
-            if glyphs.iter().any(|glyph| glyph.page != page) {
-                return Err(PyValueError::new_err(format!("a glyph listed under page {page} comes from another page")));
-            }
-            ids.insert(page, glyphs.iter().map(|glyph| glyph.glyph.id.clone()).collect());
-        }
+        let ids = self.removal_ids(selection)?;
         let bytes = self.inner.remove_glyphs(&ids).map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
         Ok(PyBytes::new(py, &bytes))
+    }
+
+    /// Remove glyphs and return the PDF bytes and any font scrubbing flags.
+    fn remove_glyphs_report<'py>(
+        &self,
+        py: Python<'py>,
+        selection: std::collections::BTreeMap<usize, Vec<PyRef<'py, PyGlyph>>>,
+    ) -> PyResult<(Bound<'py, PyBytes>, Vec<Bound<'py, pyo3::types::PyDict>>)> {
+        let ids = self.removal_ids(selection)?;
+        let (bytes, report) = self.inner.remove_glyphs_report(&ids)
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        let flags = report.flags.into_iter().map(|flag| {
+            let dict = pyo3::types::PyDict::new(py);
+            dict.set_item("font_id", flag.font_id)?;
+            dict.set_item("reason", flag.reason)?;
+            Ok(dict)
+        }).collect::<PyResult<Vec<_>>>()?;
+        Ok((PyBytes::new(py, &bytes), flags))
     }
 
     /// Rewrite side content using a callable and return the new PDF bytes.
@@ -334,6 +362,10 @@ impl PyGlyph {
     #[getter]
     fn effective_size(&self) -> f32 {
         self.glyph.effective_size
+    }
+    #[getter]
+    fn visible(&self) -> bool {
+        self.glyph.visible
     }
     fn __repr__(&self) -> String {
         format!("Glyph({:?} {} at {:?})", &*self.glyph.unicode, self.glyph.id, (self.glyph.origin.x, self.glyph.origin.y))
