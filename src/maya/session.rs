@@ -129,6 +129,13 @@ impl MayaDocument {
         super::glyphs::page_glyphs(&self.document, self.generation, &self.fonts, &content, &geometry)
     }
 
+    /// Return the deterministic execution trace for a zero-based page.
+    pub fn page_trace(&self, page: usize) -> Result<super::trace::PageTrace> {
+        let content = self.page_content(page)?;
+        let geometry = self.page_geometry(page)?;
+        super::glyphs::page_trace(&self.document, self.generation, &self.fonts, &content, &geometry, page)
+    }
+
     /// Return coverage for the decoded page content and invoked Forms.
     pub fn page_content_report(&self, page: usize) -> Result<PageContentReport> {
         Ok(self.page_content(page)?.report)

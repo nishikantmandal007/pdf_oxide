@@ -14,6 +14,7 @@ mod redact;
 pub(crate) mod standard_fonts;
 pub mod session;
 pub mod stream;
+pub mod trace;
 
 pub use crate::redaction::font_scrub::{FontScrubFlag, RemovalReport};
 pub use session::MayaDocument;

@@ -66,6 +66,9 @@ pub struct ContentStream {
     pub forms: Vec<FormInvocation>,
     /// Resources in scope for this stream.
     pub resources: Dictionary,
+    // Structure namespace and optional-content memberships of the owning object.
+    pub(super) struct_parents: Option<Object>,
+    pub(super) optional_content: Vec<Object>,
     /// Final parser offset, including any trailing trivia.
     pub bytes_consumed: usize,
 }
@@ -273,6 +276,7 @@ impl Reader<'_> {
             }
         }
         let mut stream = self.parse(bytes, parts, resources, None)?;
+        stream.struct_parents = page.get("StructParents").cloned();
         self.read_annotations(page, &mut stream)?;
         Ok(PageContent { stream, report: self.report })
     }
@@ -298,7 +302,8 @@ impl Reader<'_> {
                         let matrix = form_matrix(self.document, dict)?;
                         let bbox = rect_entry(self.document, dict, "BBox")?;
                         let aa = ap_matrix(matrix, bbox, rect);
-                        let ap_stream = self.form(val.clone(), obj_ref, form_resources.as_ref(), None, 0)?;
+                        let mut ap_stream = self.form(val.clone(), obj_ref, form_resources.as_ref(), None, 0)?;
+                        ap_stream.optional_content.extend(annot_dict.get("OC").cloned());
                         stream.forms.push(FormInvocation {
                             operator_index: stream.operators.len() + ap_slot,
                             kind: SurfaceKind::Annotation {
@@ -324,7 +329,8 @@ impl Reader<'_> {
                                 let matrix = form_matrix(self.document, dict)?;
                                 let bbox = rect_entry(self.document, dict, "BBox")?;
                                 let aa = ap_matrix(matrix, bbox, rect);
-                                let ap_stream = self.form(st_val.clone(), st_ref, form_resources.as_ref(), None, 0)?;
+                                let mut ap_stream = self.form(st_val.clone(), st_ref, form_resources.as_ref(), None, 0)?;
+                                ap_stream.optional_content.extend(annot_dict.get("OC").cloned());
                                 stream.forms.push(FormInvocation {
                                     operator_index: stream.operators.len() + ap_slot,
                                     kind: SurfaceKind::Annotation {
@@ -431,7 +437,7 @@ impl Reader<'_> {
         balance.finish(cursor.pos)?;
         let bytes_consumed = cursor.pos;
         self.report.bytes_consumed += bytes_consumed;
-        Ok(ContentStream { bytes, parts, operators, forms, resources: resources.clone(), bytes_consumed })
+        Ok(ContentStream { bytes, parts, operators, forms, resources: resources.clone(), struct_parents: None, optional_content: Vec::new(), bytes_consumed })
     }
 
     fn char_procs(
@@ -677,8 +683,15 @@ impl Reader<'_> {
         self.active_forms.push(reference);
         let mut bytes = Vec::new();
         let mut parts = Vec::new();
+        let struct_parents = value.as_dict().and_then(|dict| dict.get("StructParents")).cloned();
+        let optional_content = value.as_dict().and_then(|dict| dict.get("OC")).cloned();
         let result = self.append_stream(&mut bytes, &mut parts, value, reference)
-            .and_then(|()| self.parse(bytes, parts, resources.unwrap_or(self.page_resources), inherited_type3));
+            .and_then(|()| self.parse(bytes, parts, resources.unwrap_or(self.page_resources), inherited_type3))
+            .map(|mut stream| {
+                stream.struct_parents = struct_parents;
+                stream.optional_content.extend(optional_content);
+                stream
+            });
         self.active_forms.pop();
         result.map_err(|err| error(offset, format!("Form {reference:?}: {err}")))
     }
@@ -915,7 +928,7 @@ pub(crate) fn resources(document: &PdfDocument, owner: &Dictionary) -> Result<Op
     }
 }
 
-fn rect_entry(document: &PdfDocument, dict: &Dictionary, key: &str) -> Result<Option<[f32; 4]>> {
+pub(super) fn rect_entry(document: &PdfDocument, dict: &Dictionary, key: &str) -> Result<Option<[f32; 4]>> {
     let Some(value) = dict.get(key) else {
         return Ok(None);
     };
@@ -1083,4 +1096,48 @@ fn validate_tint(document: &PdfDocument, tint: &Object) -> Result<()> {
         Object::Dictionary(_) | Object::Stream { .. } => Ok(()),
         _ => Err(Error::InvalidPdf("invalid inline image tint transform".into())),
     }
+}
+
+
+// Parse a DA with the strict content tokenizer. A DA describes a text state
+// rather than a complete content stream and therefore has no BT/ET balance.
+pub(super) fn default_appearance(bytes: Vec<u8>) -> Result<super::trace::DefaultAppearance> {
+    use super::glyphs::Color;
+    use super::trace::DefaultAppearance;
+    let mut appearance = DefaultAppearance::default();
+    let mut cursor = Cursor::new(&bytes);
+    loop {
+        cursor.trivia();
+        if cursor.rest().is_empty() {
+            break;
+        }
+        let start = cursor.pos;
+        let (name, operands) = cursor.operation()?;
+        if !valid_operands(name, &operands) {
+            return Err(error(start, format!("invalid /DA operator {name}")));
+        }
+        match build_operator(name, operands) {
+            Operator::Tf { font, size } => {
+                appearance.font = Some(font);
+                appearance.size = Some(size);
+            },
+            Operator::SetFillGray { gray } => {
+                appearance.color = Some(Color { space: "DeviceGray".into(), components: vec![gray] });
+            },
+            Operator::SetFillRgb { r, g, b } => {
+                appearance.color = Some(Color { space: "DeviceRGB".into(), components: vec![r, g, b] });
+            },
+            Operator::SetFillCmyk { c, m, y, k } => {
+                appearance.color = Some(Color { space: "DeviceCMYK".into(), components: vec![c, m, y, k] });
+            },
+            Operator::SetFillColorSpace { name } => appearance.color = Some(Color::initial(&name)),
+            Operator::SetFillColor { components } | Operator::SetFillColorN { components, .. } => {
+                appearance.color.get_or_insert_with(|| Color::initial("DeviceGray")).components = components;
+            },
+            _ => {},
+        }
+        cursor.strings.clear();
+    }
+    appearance.bytes = bytes;
+    Ok(appearance)
 }

@@ -3,6 +3,8 @@
 //! This module provides Python bindings for the PDF library, exposing the core functionality
 //! through a Python-friendly API with proper error handling and type hints.
 
+mod maya_trace;
+
 use std::collections::HashSet;
 use std::path::PathBuf;
 
@@ -130,6 +132,27 @@ impl PyMayaDocument {
         let glyphs = self.inner.page_glyphs(page).map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
         let (instance, generation) = (self.inner.instance(), self.inner.generation());
         Ok(glyphs.into_iter().map(|glyph| PyGlyph { glyph, instance, generation, page }).collect())
+    }
+
+    /// Return a zero-based page's execution trace as dictionaries and lists.
+    ///
+    /// The glyph table uses aligned columns. Each show covers [start, end) and
+    /// indexes a shared style. Position columns contain consecutive x/y pairs.
+    /// User quads use x0/y0/x2/y2 corners in glyph order, with sparse overrides
+    /// for non-axis-aligned quads. Transform user quads to display space and apply
+    /// display_quad_overrides for the clipped display quads. The visible column
+    /// describes rectangular clipping. The paint_enabled column also checks
+    /// text rendering mode, alpha and default optional-content visibility.
+    /// TJ adjustments are keyed by glyph index. Rectangle batches give four consecutive x/y pairs
+    /// per paint. Merge their orders with the ordinary path orders for paint order.
+    fn page_trace<'py>(
+        &self,
+        py: Python<'py>,
+        page: usize,
+    ) -> PyResult<Bound<'py, pyo3::types::PyDict>> {
+        let trace = py.detach(|| self.inner.page_trace(page))
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        maya_trace::page(py, trace)
     }
 
     /// Remove exactly the given glyphs (page index -> glyphs) and return the
@@ -357,7 +380,13 @@ impl PyGlyph {
     }
     #[getter]
     fn advance(&self) -> f32 {
-        self.glyph.advance
+        let p = self.glyph.advance;
+        p.x.hypot(p.y) * self.glyph.page_unit
+    }
+    /// Signed pen displacement in PDF user space.
+    #[getter]
+    fn advance_vector(&self) -> (f32, f32) {
+        (self.glyph.advance.x, self.glyph.advance.y)
     }
     #[getter]
     fn effective_size(&self) -> f32 {

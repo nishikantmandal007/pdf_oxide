@@ -17,6 +17,10 @@ use super::geometry::{PageGeometry, Quad};
 use super::cmap::{self, CMap};
 use super::standard_fonts;
 use super::stream::{named_resource, resolve, ContentStream, FormInvocation, PageContent, SurfaceKind};
+use super::trace::{
+    graphics_state, properties, Clip, CurrentPath, FillRule, MarkedContent, OptionalContent,
+    PageTrace, Subpath, TjAdjustment, TraceGlyph, TraceMetadata, TraceSource, TraceSurface, Visibility,
+};
 use crate::content::{Matrix, Operator, TextElement};
 use crate::fonts::FontInfo;
 use crate::geometry::Point;
@@ -61,7 +65,7 @@ pub struct Color {
 }
 
 impl Color {
-    fn initial(space: &str) -> Self {
+    pub(super) fn initial(space: &str) -> Self {
         let components = match space {
             "DeviceGray" | "CalGray" | "G" => vec![0.0],
             "DeviceRGB" | "CalRGB" | "Lab" | "RGB" => vec![0.0, 0.0, 0.0],
@@ -125,9 +129,11 @@ pub struct GlyphRecord {
     /// Corners in Maya page space: lower-left, lower-right, upper-right, upper-left
     /// in glyph space.
     pub quad: Quad,
-    /// Length in Maya page space of the pen displacement this glyph causes;
-    /// unsigned, so mirrored or negative `Tz` text reports a positive length.
-    pub advance: f32,
+    /// Signed displacement of the text pen in PDF user space. Includes applied
+    /// character and word spacing. Numeric TJ adjustments are separate events.
+    pub advance: Point,
+    #[cfg(feature = "python")]
+    pub(crate) page_unit: f32,
     /// Vertical em size in Maya page space after every transform.
     pub effective_size: f32,
     /// Whether any portion of the glyph survives active Form/surface `/BBox` clips (§8.10.1).
@@ -159,6 +165,44 @@ pub fn page_glyphs(
     content: &PageContent,
     geometry: &PageGeometry,
 ) -> Result<Vec<GlyphRecord>> {
+    Ok(walk_page(document, generation, fonts, content, geometry, None)?.0)
+}
+
+pub(super) fn page_trace(
+    document: &PdfDocument,
+    generation: u64,
+    fonts: &FontCache,
+    content: &PageContent,
+    geometry: &PageGeometry,
+    page: usize,
+) -> Result<PageTrace> {
+    let (metadata, containers) = TraceMetadata::read(document, page)?;
+    let builder = TraceBuilder {
+        metadata,
+        page: PageTrace {
+            page_geometry: *geometry,
+            glyphs: Vec::new(),
+            geometry: Vec::new(),
+            clips: Vec::new(),
+            marked_content: Vec::new(),
+            visibility: vec![Visibility::default()],
+            surfaces: Vec::new(),
+            containers,
+        },
+    };
+    walk_page(document, generation, fonts, content, geometry, Some(builder))?.1
+        .map(|builder| builder.page)
+        .ok_or_else(|| Error::InvalidOperation("missing page trace".into()))
+}
+
+fn walk_page(
+    document: &PdfDocument,
+    generation: u64,
+    fonts: &FontCache,
+    content: &PageContent,
+    geometry: &PageGeometry,
+    trace: Option<TraceBuilder>,
+) -> Result<(Vec<GlyphRecord>, Option<TraceBuilder>)> {
     let mut cache = fonts.0.lock().unwrap_or_else(|poisoned| {
         fonts.0.clear_poison();
         let mut cache = poisoned.into_inner();
@@ -176,10 +220,14 @@ pub fn page_glyphs(
         path: Arc::from([]),
         forms: Arc::from([]),
         glyphs: Vec::new(),
+        trace,
+        marked: None,
+        memberships: Vec::new(),
+        text_outline: false,
     };
     let state = GraphicsState::default();
     walker.stream(&content.stream, state)?;
-    Ok(walker.glyphs)
+    Ok((walker.glyphs, walker.trace))
 }
 
 #[derive(Clone)]
@@ -228,6 +276,9 @@ struct GraphicsState {
     stroke: Arc<Color>,
     text: TextState,
     clips: Vec<ClipRect>,
+    trace_clip: Option<usize>,
+    visibility: usize,
+    line_width: f32,
 }
 
 impl Default for GraphicsState {
@@ -238,6 +289,9 @@ impl Default for GraphicsState {
             stroke: Arc::new(Color::initial("DeviceGray")),
             text: TextState::default(),
             clips: Vec::new(),
+            trace_clip: None,
+            visibility: 0,
+            line_width: 1.0,
         }
     }
 }
@@ -280,6 +334,30 @@ pub struct Font {
     metrics: Metrics,
 }
 
+struct TraceBuilder {
+    metadata: TraceMetadata,
+    page: PageTrace,
+}
+
+impl TraceBuilder {
+    fn update_visibility(&mut self, state: &mut GraphicsState, memberships: &[OptionalContent]) {
+        let current = &self.page.visibility[state.visibility];
+        if current.optional_content != memberships {
+            let mut visibility = current.clone();
+            visibility.optional_content = memberships.to_vec();
+            visibility.default_visible = memberships.iter().all(|oc| oc.default_visible);
+            self.set_visibility(state, visibility);
+        }
+    }
+
+    fn set_visibility(&mut self, state: &mut GraphicsState, visibility: Visibility) {
+        if self.page.visibility[state.visibility] != visibility {
+            state.visibility = self.page.visibility.len();
+            self.page.visibility.push(visibility);
+        }
+    }
+}
+
 struct Walker<'a> {
     document: &'a PdfDocument,
     geometry: &'a PageGeometry,
@@ -290,18 +368,63 @@ struct Walker<'a> {
     path: Arc<[usize]>,
     forms: Arc<[Option<ObjectRef>]>,
     glyphs: Vec<GlyphRecord>,
+    trace: Option<TraceBuilder>,
+    marked: Option<usize>,
+    memberships: Vec<OptionalContent>,
+    text_outline: bool,
 }
 
 impl Walker<'_> {
     fn invoke_surface(&mut self, invocation: &FormInvocation, mut inner: GraphicsState) -> Result<()> {
+        let source = TraceSource {
+            path: self.path.clone(),
+            operator: invocation.operator_index,
+            ctm: inner.ctm,
+        };
+        let child_path: Arc<[usize]> = Arc::from(invocation.child_path(&self.path));
+        let memberships = self.memberships.len();
+        if let Some(trace) = &mut self.trace {
+            if !finite_matrix(inner.ctm) {
+                return Err(Error::InvalidPdf("nonfinite surface CTM".into()));
+            }
+            for optional in &invocation.stream.optional_content {
+                self.memberships.push(trace.metadata.optional(self.document, optional)?);
+            }
+            trace.update_visibility(&mut inner, &self.memberships);
+            trace.page.surfaces.push(TraceSurface {
+                source: source.clone(),
+                path: child_path.clone(),
+                object: invocation.object,
+                kind: invocation.kind.clone(),
+            });
+        }
         if let Some(bbox) = invocation.bbox {
             inner.clips.push(clip_from_bbox(&inner.ctm, &self.geometry.user_to_page, bbox));
+            if let Some(trace) = &mut self.trace {
+                let [x0, y0, x1, y1] = bbox;
+                let corners = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+                    .map(|(x, y)| inner.ctm.transform_point(x, y));
+                if corners.iter().any(|p| !p.x.is_finite() || !p.y.is_finite()) {
+                    return Err(Error::InvalidPdf("nonfinite transformed surface BBox".into()));
+                }
+                let parent = inner.trace_clip;
+                inner.trace_clip = Some(trace.page.clips.len());
+                trace.page.clips.push(Clip {
+                    parent,
+                    source,
+                    rule: FillRule::NonZero,
+                    path: vec![Subpath::rect(corners)],
+                    implicit_bbox: true,
+                });
+            }
         }
-        let outer = (self.path.clone(), self.forms.clone());
-        self.path = Arc::from(invocation.child_path(&outer.0));
+        let outer = (self.path.clone(), self.forms.clone(), self.text_outline, self.marked);
+        self.path = child_path;
         self.forms = outer.1.iter().copied().chain([invocation.object]).collect();
+        self.text_outline |= matches!(invocation.kind, SurfaceKind::CharProc { .. });
         let result = self.stream(&invocation.stream, inner);
-        (self.path, self.forms) = outer;
+        (self.path, self.forms, self.text_outline, self.marked) = outer;
+        self.memberships.truncate(memberships);
         result
     }
 
@@ -309,6 +432,10 @@ impl Walker<'_> {
         let entry_ctm = entry.ctm;
         let mut state = entry;
         let mut saved: Vec<GraphicsState> = Vec::new();
+        let mut current_path = CurrentPath::default();
+        let mut adjustments = Vec::new();
+        let entry_marked = self.marked;
+        let namespace = if self.trace.is_some() { TraceMetadata::namespace(self.document, stream)? } else { None };
         let mut op_surfaces: HashMap<usize, Vec<usize>> = HashMap::new();
         let mut annotations: Vec<usize> = Vec::new();
         for (i, inv) in stream.forms.iter().enumerate() {
@@ -319,6 +446,21 @@ impl Walker<'_> {
             }
         }
         for (index, spanned) in stream.operators.iter().enumerate() {
+            if let Some(trace) = &mut self.trace {
+                let source = || TraceSource { path: self.path.clone(), operator: index, ctm: state.ctm };
+                let prior_clip = state.trace_clip;
+                let rectangle = current_path.apply(
+                    &spanned.operator, state.ctm, source, &mut trace.page, &mut state.trace_clip,
+                    state.visibility, state.line_width, self.text_outline,
+                )?;
+                if let Some(corners) = rectangle {
+                    state.clips.push(clip_from_quad(self.geometry.quad_to_page(corners)));
+                } else if state.trace_clip != prior_clip && trace.page.clips.last().is_some_and(|clip| {
+                    clip.path.iter().all(|subpath| !subpath.has_edges())
+                }) {
+                    state.clips.push(ClipRect::Empty);
+                }
+            }
             let text = &mut state.text;
             let surfaces = op_surfaces.get(&index).map(Vec::as_slice).unwrap_or_default();
             match &spanned.operator {
@@ -328,15 +470,22 @@ impl Walker<'_> {
                     state = saved.pop().ok_or_else(|| Error::InvalidPdf("unbalanced Q".into()))?;
                     state.text.matrix = matrix;
                     state.text.line = line;
+                    if let Some(trace) = &mut self.trace {
+                        trace.update_visibility(&mut state, &self.memberships);
+                    }
                 },
                 Operator::Cm { a, b, c, d, e, f } => {
                     state.ctm = Matrix { a: *a, b: *b, c: *c, d: *d, e: *e, f: *f }.multiply(&state.ctm);
+                    if self.trace.is_some() && !finite_matrix(state.ctm) {
+                        return Err(Error::InvalidPdf("nonfinite CTM".into()));
+                    }
                 },
                 Operator::BeginText => {
+                    adjustments.clear();
                     text.matrix = Matrix::identity();
                     text.line = Matrix::identity();
                 },
-                Operator::EndText => {},
+                Operator::EndText => adjustments.clear(),
                 Operator::Tc { char_space } => text.character_spacing = *char_space,
                 Operator::Tw { word_space } => text.word_spacing = *word_space,
                 Operator::Tz { scale } => text.horizontal_scaling = *scale / 100.0,
@@ -344,7 +493,13 @@ impl Walker<'_> {
                 Operator::Ts { rise } => text.rise = *rise,
                 Operator::Tr { render } => text.render_mode = *render,
                 Operator::SetExtGState { dict_name } => {
-                    if let Some((object, font, size)) = self.state_font(&stream.resources, dict_name)? {
+                    let (gs, _) = named_resource(self.document, &stream.resources, "ExtGState", dict_name)?;
+                    if let Some(trace) = &mut self.trace {
+                        let mut visibility = trace.page.visibility[state.visibility].clone();
+                        graphics_state(self.document, &gs, &mut visibility, &mut state.line_width)?;
+                        trace.set_visibility(&mut state, visibility);
+                    }
+                    if let Some((object, font, size)) = self.state_font(&gs, dict_name)? {
                         let text = &mut state.text;
                         text.font = Some((None, object, font));
                         text.font_size = size;
@@ -355,6 +510,7 @@ impl Walker<'_> {
                             let inner = GraphicsState {
                                 ctm: invocation.matrix.multiply(&state.ctm),
                                 clips: state.clips.clone(),
+                                trace_clip: state.trace_clip,
                                 ..GraphicsState::default()
                             };
                             self.invoke_surface(invocation, inner)?;
@@ -366,34 +522,44 @@ impl Walker<'_> {
                     text.font = Some((Some(Arc::from(font.as_str())), object, info));
                     text.font_size = *size;
                 },
-                Operator::Td { tx, ty } => move_line(text, *tx, *ty),
+                Operator::Td { tx, ty } => {
+                    adjustments.clear();
+                    move_line(text, *tx, *ty);
+                },
                 Operator::TD { tx, ty } => {
+                    adjustments.clear();
                     text.leading = -*ty;
                     move_line(text, *tx, *ty);
                 },
                 Operator::Tm { a, b, c, d, e, f } => {
+                    adjustments.clear();
                     text.line = Matrix { a: *a, b: *b, c: *c, d: *d, e: *e, f: *f };
                     text.matrix = text.line;
                 },
-                Operator::TStar => next_line(text),
+                Operator::TStar => {
+                    adjustments.clear();
+                    next_line(text);
+                },
                 Operator::Tj { text: bytes } => {
-                    self.show(&mut state, index, 0, bytes, stream, surfaces)?;
+                    self.show(&mut state, index, 0, bytes, stream, surfaces, &mut adjustments)?;
                 },
                 Operator::Quote { text: bytes } => {
+                    adjustments.clear();
                     next_line(&mut state.text);
-                    self.show(&mut state, index, 0, bytes, stream, surfaces)?;
+                    self.show(&mut state, index, 0, bytes, stream, surfaces, &mut adjustments)?;
                 },
                 Operator::DoubleQuote { word_space, char_space, text: bytes } => {
+                    adjustments.clear();
                     state.text.word_spacing = *word_space;
                     state.text.character_spacing = *char_space;
                     next_line(&mut state.text);
-                    self.show(&mut state, index, 0, bytes, stream, surfaces)?;
+                    self.show(&mut state, index, 0, bytes, stream, surfaces, &mut adjustments)?;
                 },
                 Operator::TJ { array } => {
                     for (element, item) in array.iter().enumerate() {
                         match item {
                             TextElement::String(bytes) => {
-                                self.show(&mut state, index, element, bytes, stream, surfaces)?;
+                                self.show(&mut state, index, element, bytes, stream, surfaces, &mut adjustments)?;
                             },
                             TextElement::Offset(amount) => {
                                 let text = &mut state.text;
@@ -404,7 +570,17 @@ impl Walker<'_> {
                                 } else {
                                     Matrix::translation(shift * text.horizontal_scaling, 0.0)
                                 };
+                                if self.trace.is_some() {
+                                    let displacement = pen_displacement(text.matrix, state.ctm, step.e, step.f);
+                                    if !displacement.x.is_finite() || !displacement.y.is_finite() {
+                                        return Err(Error::InvalidPdf("nonfinite user-space TJ displacement".into()));
+                                    }
+                                    adjustments.push(TjAdjustment { operator: index, element, value: *amount, displacement });
+                                }
                                 text.matrix = step.multiply(&text.matrix);
+                                if self.trace.is_some() && !finite_matrix(text.matrix) {
+                                    return Err(Error::InvalidPdf("nonfinite TJ displacement".into()));
+                                }
                             },
                         }
                     }
@@ -430,6 +606,7 @@ impl Walker<'_> {
                             let inner = GraphicsState {
                                 ctm: invocation.matrix.multiply(&entry_ctm),
                                 clips: state.clips.clone(),
+                                trace_clip: state.trace_clip,
                                 ..GraphicsState::default()
                             };
                             self.invoke_surface(invocation, inner)?;
@@ -457,10 +634,34 @@ impl Walker<'_> {
                             let inner = GraphicsState {
                                 ctm: invocation.matrix.multiply(&entry_ctm),
                                 clips: state.clips.clone(),
+                                trace_clip: state.trace_clip,
                                 ..GraphicsState::default()
                             };
                             self.invoke_surface(invocation, inner)?;
                         }
+                    }
+                },
+                Operator::SetLineWidth { width } if self.trace.is_some() => {
+                    if *width < 0.0 {
+                        return Err(Error::InvalidPdf("negative line width".into()));
+                    }
+                    state.line_width = *width;
+                },
+                Operator::BeginMarkedContent { tag } if self.trace.is_some() => {
+                    self.push_mark(stream, namespace, &mut state, index, tag, None)?;
+                },
+                Operator::BeginMarkedContentDict { tag, properties } if self.trace.is_some() => {
+                    self.push_mark(stream, namespace, &mut state, index, tag, Some(properties))?;
+                },
+                Operator::EndMarkedContent if self.trace.is_some() => {
+                    let Some(trace) = &mut self.trace else { continue };
+                    let frame = self.marked.filter(|id| Some(*id) != entry_marked)
+                        .and_then(|id| trace.page.marked_content.get(id))
+                        .ok_or_else(|| Error::InvalidPdf("unbalanced EMC".into()))?;
+                    self.marked = frame.parent;
+                    if frame.optional_content.is_some() {
+                        self.memberships.pop();
+                        trace.update_visibility(&mut state, &self.memberships);
                     }
                 },
                 Operator::Do { .. } => {
@@ -478,6 +679,10 @@ impl Walker<'_> {
                 _ => {},
             }
         }
+        current_path.finish()?;
+        if self.marked != entry_marked {
+            return Err(Error::InvalidPdf("unbalanced marked content at end of stream".into()));
+        }
         for ann_idx in annotations {
             let invocation = &stream.forms[ann_idx];
             let inner = GraphicsState {
@@ -489,14 +694,57 @@ impl Walker<'_> {
         Ok(())
     }
 
+    fn push_mark(
+        &mut self,
+        stream: &ContentStream,
+        namespace: Option<i64>,
+        state: &mut GraphicsState,
+        operator: usize,
+        tag: &str,
+        property: Option<&Object>,
+    ) -> Result<()> {
+        let Some(trace) = &mut self.trace else { return Ok(()) };
+        let mut mcid = None;
+        let mut properties_name = None;
+        let mut optional_content = None;
+        if let Some(property) = property {
+            let (name, raw) = properties(self.document, stream, property)?;
+            properties_name = name;
+            let (id, value) = TraceMetadata::mark_properties(self.document, &raw)?;
+            mcid = id;
+            if tag == "OC" {
+                optional_content = Some(trace.metadata.optional(self.document, &raw)?);
+            } else if let Some(oc) = value.as_dict().and_then(|d| d.get("OC")) {
+                optional_content = Some(trace.metadata.optional(self.document, oc)?);
+            }
+        } else if tag == "OC" {
+            return Err(Error::InvalidPdf("/OC marked content requires properties".into()));
+        }
+        if let Some(oc) = &optional_content {
+            self.memberships.push(oc.clone());
+            trace.update_visibility(state, &self.memberships);
+        }
+        let parent = self.marked;
+        self.marked = Some(trace.page.marked_content.len());
+        trace.page.marked_content.push(MarkedContent {
+            parent,
+            source: TraceSource { path: self.path.clone(), operator, ctm: state.ctm },
+            tag: tag.to_string(),
+            mcid,
+            properties_name,
+            structure: trace.metadata.structure(self.document, namespace, mcid)?,
+            optional_content,
+        });
+        Ok(())
+    }
+
     fn font(&mut self, resources: &HashMap<String, Object>, name: &str) -> Result<(Option<ObjectRef>, Arc<Font>)> {
         let (value, object) = named_resource(self.document, resources, "Font", name)?;
         self.load_font(value, object, name)
     }
 
     /// The font and size an ExtGState's `/Font [font size]` entry sets (§8.4.5), if any.
-    fn state_font(&mut self, resources: &HashMap<String, Object>, name: &str) -> Result<Option<(Option<ObjectRef>, Arc<Font>, f32)>> {
-        let (state, _) = named_resource(self.document, resources, "ExtGState", name)?;
+    fn state_font(&mut self, state: &Object, name: &str) -> Result<Option<(Option<ObjectRef>, Arc<Font>, f32)>> {
         let Some(entry) = state.as_dict().and_then(|dict| dict.get("Font")) else {
             return Ok(None);
         };
@@ -622,6 +870,7 @@ impl Walker<'_> {
         bytes: &[u8],
         stream: &ContentStream,
         surfaces: &[usize],
+        tj_before: &mut Vec<TjAdjustment>,
     ) -> Result<()> {
         let text = &state.text;
         let (resource, object, font) = text.font.clone()
@@ -666,25 +915,19 @@ impl Walker<'_> {
             let rendering = params.multiply(&matrix).multiply(&state.ctm);
             let word = len == 1 && code == 32;
             let spacing = text.character_spacing + if word { text.word_spacing } else { 0.0 };
-            let next = if vertical {
-                Matrix::translation(0.0, displacement * text.font_size + spacing).multiply(&matrix)
+            let (dx, dy) = if vertical {
+                (0.0, displacement * text.font_size + spacing)
             } else {
-                Matrix::translation((width * text.font_size + spacing) * text.horizontal_scaling, 0.0).multiply(&matrix)
+                ((width * text.font_size + spacing) * text.horizontal_scaling, 0.0)
             };
+            let next = Matrix::translation(dx, dy).multiply(&matrix);
             let to_page = self.geometry.user_to_page;
             let corner = |x: f32, y: f32| {
                 let user = rendering.transform_point(x, y);
                 to_page.transform_point(user.x, user.y)
             };
             let origin = corner(0.0, 0.0);
-            let pen_at = |m: &Matrix| {
-                let user = Matrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: text.rise }
-                    .multiply(m)
-                    .multiply(&state.ctm)
-                    .transform_point(0.0, 0.0);
-                to_page.transform_point(user.x, user.y)
-            };
-            let advance = distance(pen_at(&matrix), pen_at(&next));
+            let advance = pen_displacement(matrix, state.ctm, dx, dy);
             let em = corner(0.0, 1.0);
             let thousandths = Matrix { a: 0.001, b: 0.0, c: 0.0, d: 0.001, e: 0.0, f: 0.0 };
             let (glyph_space, [left, low, right, high]) = match &font.metrics {
@@ -696,17 +939,14 @@ impl Walker<'_> {
             let heights = corners.map(|(x, y)| glyph_space.transform_point(x, y).y);
             let (descent, ascent) = heights.iter().fold((f32::MAX, f32::MIN), |(lo, hi), &y| (lo.min(y), hi.max(y)));
             let outline = glyph_space.multiply(&rendering);
-            let glyph_corner = |x: f32, y: f32| {
-                let user = outline.transform_point(x, y);
-                to_page.transform_point(user.x, user.y)
-            };
-            let raw_quad = corners.map(|(x, y)| glyph_corner(x, y));
+            let raw_user_quad = corners.map(|(x, y)| outline.transform_point(x, y));
+            let raw_quad = self.geometry.quad_to_page(raw_user_quad);
             let (visible, quad) = clip_quad(raw_quad, &state.clips);
             let unicode = self.unicode.entry((Arc::as_ptr(&font) as usize, code, len))
                 .or_insert_with(|| (font.clone(), Arc::from(unicode(&font, cmap.as_deref(), code, cid, &bytes[offset..offset + len]))))
                 .1
                 .clone();
-            self.glyphs.push(GlyphRecord {
+            let glyph = GlyphRecord {
                 id: GlyphId { path: self.path.clone(), operator, string, offset, len },
                 forms: self.forms.clone(),
                 code,
@@ -732,9 +972,37 @@ impl Walker<'_> {
                 origin,
                 quad,
                 advance,
+                #[cfg(feature = "python")]
+                page_unit: to_page.a.abs().max(to_page.b.abs()),
                 effective_size: distance(origin, em),
                 visible,
-            });
+            };
+            if let Some(trace) = &mut self.trace {
+                if !finite_matrix(rendering) || !finite_matrix(next)
+                    || [advance.x, advance.y, glyph.effective_size].iter().any(|n| !n.is_finite())
+                    || raw_user_quad.iter().chain(&quad).any(|p| !p.x.is_finite() || !p.y.is_finite())
+                {
+                    return Err(Error::InvalidPdf("nonfinite glyph geometry".into()));
+                }
+                let visibility = &trace.page.visibility[state.visibility];
+                let fill = matches!(text.render_mode, 0 | 2 | 4 | 6) && visibility.fill_alpha > 0.0;
+                let stroke = matches!(text.render_mode, 1 | 2 | 5 | 6) && visibility.stroke_alpha > 0.0;
+                trace.page.glyphs.push(TraceGlyph {
+                    glyph,
+                    ctm: state.ctm,
+                    raw_user_quad,
+                    display_quad_clipped: raw_quad != quad,
+                    clip: state.trace_clip,
+                    marked_content: self.marked,
+                    visibility: state.visibility,
+                    paint_enabled: visible && visibility.default_visible && (fill || stroke),
+                    order: trace.page.glyphs.len() + trace.page.geometry.len(),
+                    tj_before: std::mem::take(tj_before),
+                    applied_word_spacing: if word { text.word_spacing } else { 0.0 },
+                });
+            } else {
+                self.glyphs.push(glyph);
+            }
             if let Some(font_matrix) = type3_matrix {
                 for &sidx in surfaces {
                     let invocation = &stream.forms[sidx];
@@ -748,6 +1016,9 @@ impl Walker<'_> {
                             stroke: state.stroke.clone(),
                             clips: state.clips.clone(),
                             text: TextState::default(),
+                            trace_clip: state.trace_clip,
+                            visibility: state.visibility,
+                            line_width: state.line_width,
                         };
                         self.invoke_surface(invocation, inner)?;
                     }
@@ -885,12 +1156,15 @@ fn distance(a: Point, b: Point) -> f32 {
 
 fn clip_from_bbox(ctm: &Matrix, user_to_page: &Matrix, [x0, y0, x1, y1]: [f32; 4]) -> ClipRect {
     let to_page = ctm.multiply(user_to_page);
-    let mut quad = [
+    clip_from_quad([
         to_page.transform_point(x0, y0),
         to_page.transform_point(x1, y0),
         to_page.transform_point(x1, y1),
         to_page.transform_point(x0, y1),
-    ];
+    ])
+}
+
+fn clip_from_quad(mut quad: Quad) -> ClipRect {
     let area2 = signed_area2(&quad);
     if !area2.is_finite() || area2.abs() <= 1e-6 {
         return ClipRect::Empty;
@@ -937,6 +1211,15 @@ fn clip_quad(quad: Quad, clips: &[ClipRect]) -> (bool, Quad) {
     if clips.iter().any(|c| matches!(c, ClipRect::Empty)) {
         return (false, quad);
     }
+    if clips.iter().all(|c| match c {
+        ClipRect::Quad(clip) => (0..4).all(|i| quad.iter().all(|&p| cross(clip[i], clip[(i + 1) % 4], p) >= -1e-5)),
+        ClipRect::Empty => false,
+    }) && {
+        let area = signed_area2(&quad).abs() * 0.5;
+        area <= 1e-6 || area > 1e-5
+    } {
+        return (true, quad);
+    }
     let raw_area = signed_area2(&quad).abs() * 0.5;
     if raw_area <= 1e-6 {
         let mid = Point {
@@ -961,7 +1244,7 @@ fn clip_quad(quad: Quad, clips: &[ClipRect]) -> (bool, Quad) {
                 return (false, quad);
             }
             let mut next = Vec::with_capacity(poly.len() + 1);
-            let mut prev = *poly.last().unwrap();
+            let Some(mut prev) = poly.last().copied() else { return (false, quad) };
             let mut prev_d = cross(a, b, prev);
             let mut prev_in = prev_d >= -1e-5;
             for &curr in &poly {
@@ -1024,4 +1307,15 @@ fn clip_quad(quad: Quad, clips: &[ClipRect]) -> (bool, Quad) {
         y: (f64::from(quad[0].y) + u * e1y + v * e2y) as f32,
     };
     (true, [at(u_min, v_min), at(u_max, v_min), at(u_max, v_max), at(u_min, v_max)])
+}
+
+fn finite_matrix(m: Matrix) -> bool {
+    [m.a, m.b, m.c, m.d, m.e, m.f].iter().all(|n| n.is_finite())
+}
+
+
+fn pen_displacement(matrix: Matrix, ctm: Matrix, dx: f32, dy: f32) -> Point {
+    let x = matrix.a * dx + matrix.c * dy;
+    let y = matrix.b * dx + matrix.d * dy;
+    Point { x: ctm.a * x + ctm.c * y, y: ctm.b * x + ctm.d * y }
 }

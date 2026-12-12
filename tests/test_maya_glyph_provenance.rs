@@ -71,7 +71,8 @@ fn test_text_state_moves_the_pen_exactly() {
     assert!(close(glyphs[0].origin.y, 800.0 - 103.0));
     assert_eq!(glyphs[1].id.string, 2);
     assert_eq!(glyphs[2].id.operator, glyphs[1].id.operator + 1);
-    assert!(close(glyphs[0].advance, step));
+    assert!(close(glyphs[0].advance.x, step));
+    assert!(close(glyphs[0].advance.y, 0.0));
 }
 
 #[test]
@@ -79,7 +80,8 @@ fn test_rotated_text_has_real_advance() {
     let doc = document(HELVETICA, b"BT /F1 12 Tf 0 1 -1 0 300 300 Tm (Ann) Tj ET", &[]);
     let glyphs = glyphs(&doc);
     let unrotated = 0.667 * 12.0;
-    assert!(close(glyphs[0].advance, unrotated), "{}", glyphs[0].advance);
+    assert!(close(glyphs[0].advance.x, 0.0));
+    assert!(close(glyphs[0].advance.y, unrotated));
     assert!(close(glyphs[1].origin.x, 300.0) && close(glyphs[1].origin.y, 500.0 - unrotated));
     assert!(close(glyphs[0].effective_size, 12.0));
 }
