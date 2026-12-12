@@ -158,6 +158,30 @@ pub fn parse_content_stream(data: &[u8]) -> Result<Vec<Operator>> {
     Ok(operators)
 }
 
+/// Parse a whole content stream without skipping malformed operators.
+pub(crate) fn parse_content_stream_strict(mut data: &[u8]) -> Option<Vec<Operator>> {
+    let mut operators = Vec::new();
+    let limit = effective_max_operators();
+    loop {
+        data = &data[data.iter().take_while(|&&b| is_whitespace(b)).count()..];
+        match data.first() {
+            None => return Some(operators),
+            Some(b'%') => {
+                let end = data.iter().position(|&b| matches!(b, b'\r' | b'\n'));
+                data = &data[end.unwrap_or(data.len())..];
+            },
+            _ => {
+                if operators.len() == limit {
+                    return None;
+                }
+                let (rest, operator) = parse_operator_with_operands(data).ok()?;
+                operators.push(operator);
+                data = rest;
+            },
+        }
+    }
+}
+
 /// Parse a content stream for path extraction, skipping BT/ET text blocks.
 ///
 /// This is a performance-optimized variant of [`parse_content_stream`] that:

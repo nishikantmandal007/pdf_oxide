@@ -5952,10 +5952,6 @@ fn zapf_dingbats_encoding_lookup(code: u8) -> Option<char> {
 /// PDFDocEncoding is a superset of ISO Latin-1 used as the default encoding
 /// for PDF text strings and metadata (bookmarks, annotations, document info).
 ///
-/// Codes 0-127 are identical to ASCII.
-/// Codes 128-159 have special mappings (different from ISO Latin-1).
-/// Codes 160-255 are identical to ISO Latin-1.
-///
 /// # PDF Spec Reference
 ///
 /// ISO 32000-1:2008, Appendix D.2, Table D.2, page 994
@@ -5970,7 +5966,16 @@ fn zapf_dingbats_encoding_lookup(code: u8) -> Option<char> {
 pub fn pdfdoc_encoding_lookup(code: u8) -> Option<char> {
     match code {
         // ASCII range (0-127)
-        0x00..=0x7F => Some(code as char),
+        0x00..=0x17 | 0x20..=0x7E => Some(code as char),
+        0x7F => None,
+        0x18 => Some('˘'),
+        0x19 => Some('ˇ'),
+        0x1A => Some('ˆ'),
+        0x1B => Some('˙'),
+        0x1C => Some('˝'),
+        0x1D => Some('˛'),
+        0x1E => Some('˚'),
+        0x1F => Some('˜'),
 
         // PDFDocEncoding special range (128-159)
         0x80 => Some('•'),        // bullet
@@ -5986,8 +5991,8 @@ pub fn pdfdoc_encoding_lookup(code: u8) -> Option<char> {
         0x8A => Some('−'),        // minus (different from hyphen!)
         0x8B => Some('‰'),        // perthousand
         0x8C => Some('„'),        // quotedblbase
-        0x8D => Some('"'),        // quotedblleft
-        0x8E => Some('"'),        // quotedblright
+        0x8D => Some('“'),        // quotedblleft
+        0x8E => Some('”'),        // quotedblright
         0x8F => Some('\u{2018}'), // quoteleft (left single quotation mark)
         0x90 => Some('\u{2019}'), // quoteright (right single quotation mark)
         0x91 => Some('‚'),        // quotesinglbase
@@ -6007,7 +6012,9 @@ pub fn pdfdoc_encoding_lookup(code: u8) -> Option<char> {
         0x9F => None,             // undefined
 
         // ISO Latin-1 range (160-255) - direct mapping
-        0xA0..=0xFF => Some(code as char),
+        0xA0 => Some('€'),
+        0xAD => None,
+        0xA1..=0xAC | 0xAE..=0xFF => Some(code as char),
     }
 }
 
@@ -9499,7 +9506,7 @@ mod tests {
     fn test_pdfdoc_encoding_ascii_range() {
         assert_eq!(pdfdoc_encoding_lookup(0x00), Some('\0'));
         assert_eq!(pdfdoc_encoding_lookup(0x41), Some('A'));
-        assert_eq!(pdfdoc_encoding_lookup(0x7F), Some('\x7F'));
+        assert_eq!(pdfdoc_encoding_lookup(0x7F), None);
     }
 
     #[test]
@@ -9518,7 +9525,7 @@ mod tests {
 
     #[test]
     fn test_pdfdoc_encoding_latin1_range() {
-        assert_eq!(pdfdoc_encoding_lookup(0xA0), Some('\u{00A0}')); // NBSP
+        assert_eq!(pdfdoc_encoding_lookup(0xA0), Some('€'));
         assert_eq!(pdfdoc_encoding_lookup(0xFF), Some('\u{00FF}')); // ydieresis
     }
 

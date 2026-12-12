@@ -54,34 +54,30 @@ impl std::fmt::Display for ObjectRef {
     }
 }
 
-/// Encode a Rust `&str` as a PDF text string byte sequence.
-///
-/// Uses PDFDocEncoding (direct code-point byte) for strings whose characters
-/// all fall within U+0000–U+00FF.  Falls back to UTF-16BE with leading BOM
-/// (`0xFE 0xFF`) for any string that contains a code point above U+00FF.
-///
-/// This is the encoding required by ISO 32000-2 §7.9.2 for all PDF text
-/// strings (metadata fields, annotation text, bookmark titles, form field
-/// values, page-label prefixes, etc.).
+/// Encode a PDF text string as PDFDocEncoding or UTF-16BE with a BOM.
 pub fn encode_pdf_text_string(s: &str) -> Vec<u8> {
-    if s.chars().all(|c| (c as u32) <= 0x00FF) {
-        s.chars().map(|c| c as u8).collect()
-    } else {
-        let mut buf = vec![0xFE_u8, 0xFF];
-        for unit in s.encode_utf16() {
-            buf.push((unit >> 8) as u8);
-            buf.push((unit & 0xFF) as u8);
+    use crate::fonts::font_dict::pdfdoc_encoding_lookup;
+
+    let encoded: Option<Vec<u8>> = s.chars().map(|c| {
+        u8::try_from(u32::from(c)).ok().filter(|&b| pdfdoc_encoding_lookup(b) == Some(c))
+            .or_else(|| (0x18..=0x1f).chain(0x80..=0xa0).find(|&b| pdfdoc_encoding_lookup(b) == Some(c)))
+    }).collect();
+    if let Some(bytes) = encoded {
+        if crate::optional_content::decode_pdf_text_string(&bytes) == s {
+            return bytes;
         }
-        buf
     }
+
+    let mut bytes = vec![0xfe, 0xff];
+    bytes.extend(s.encode_utf16().flat_map(u16::to_be_bytes));
+    bytes
 }
 
 impl Object {
     /// Create a PDF text string object from a Rust string.
     ///
     /// Accepts `&str`, `String`, or any type that implements `AsRef<str>`.
-    /// Encodes using PDFDocEncoding for characters within U+0000–U+00FF,
-    /// or UTF-16BE with BOM for strings that contain characters above U+00FF.
+    /// Encodes using PDFDocEncoding when possible, otherwise UTF-16BE with a BOM.
     pub fn text_string(s: impl AsRef<str>) -> Self {
         Object::String(encode_pdf_text_string(s.as_ref()))
     }
@@ -1208,13 +1204,18 @@ mod tests {
 
     #[test]
     fn test_encode_pdf_text_string_all_latin1_supplement() {
-        // Verify every character U+0080–U+00FF maps to its code-point byte
+        // PDFDocEncoding is not Latin-1 at 0x80–0xA0 and 0xAD (ISO 32000-2 Annex D.3):
+        // those Latin-1 chars need UTF-16BE, every other U+00A1–U+00FF is its own byte.
         for cp in 0x80_u32..=0xFF {
             let ch = char::from_u32(cp).unwrap();
-            let s: String = ch.into();
-            let bytes = encode_pdf_text_string(&s);
-            assert_eq!(bytes, vec![cp as u8], "failed for U+{:04X}", cp);
+            let bytes = encode_pdf_text_string(&ch.to_string());
+            if cp <= 0xA0 || cp == 0xAD {
+                assert_eq!(bytes[..2], [0xFE, 0xFF], "U+{cp:04X} must not reuse a PDFDocEncoding byte");
+            } else {
+                assert_eq!(bytes, vec![cp as u8], "failed for U+{cp:04X}");
+            }
         }
+        assert_eq!(encode_pdf_text_string("\u{2022}\u{20AC}"), vec![0x80, 0xA0]);
     }
 
     #[test]

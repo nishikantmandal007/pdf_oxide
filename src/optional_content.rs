@@ -160,11 +160,7 @@ impl OcmdPolicy {
 
 /// Decode a PDF text string per ISO 32000-1 §7.9.2.
 ///
-/// Handles:
-///  - UTF-16BE with `FE FF` BOM
-///  - UTF-16LE with `FF FE` BOM
-///  - UTF-8 (lenient — non-spec PDFs sometimes embed raw UTF-8)
-///  - PDFDocEncoding fallback (the spec default for non-BOM strings)
+/// Supports UTF-16 with a BOM, UTF-8, and PDFDocEncoding.
 pub fn decode_pdf_text_string(bytes: &[u8]) -> String {
     if bytes.len() >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF {
         let utf16_pairs: Vec<u16> = bytes[2..]
@@ -184,13 +180,15 @@ pub fn decode_pdf_text_string(bytes: &[u8]) -> String {
             .collect();
         String::from_utf16(&utf16_pairs)
             .unwrap_or_else(|_| String::from_utf8_lossy(bytes).to_string())
+    } else if let Some(utf8) = bytes.strip_prefix(b"\xef\xbb\xbf") {
+        String::from_utf8_lossy(utf8).into_owned()
+    } else if let Some(utf8) = std::str::from_utf8(bytes).ok().filter(|s| !s.is_ascii()) {
+        utf8.to_owned()
     } else {
-        String::from_utf8(bytes.to_vec()).unwrap_or_else(|_| {
-            bytes
-                .iter()
-                .filter_map(|&b| crate::fonts::font_dict::pdfdoc_encoding_lookup(b))
-                .collect()
-        })
+        bytes
+            .iter()
+            .map(|&b| crate::fonts::font_dict::pdfdoc_encoding_lookup(b).unwrap_or('\u{fffd}'))
+            .collect()
     }
 }
 

@@ -24,12 +24,12 @@ use crate::object::Object;
 /// §5.1 — surfaced so callers can assert the scrub did real work).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SanitizeCounts {
-    /// Catalog `/Metadata` (XMP) streams removed (0 or 1).
+    /// Metadata entries removed.
     pub metadata_streams: usize,
     /// Document JavaScript / action carriers removed
     /// (`/OpenAction`, `/AA`, `/Names/JavaScript`).
     pub javascript: usize,
-    /// `/Names/EmbeddedFiles` name-tree roots removed (0 or 1).
+    /// Embedded and associated file entries removed.
     pub embedded_files: usize,
 }
 
@@ -109,6 +109,16 @@ pub fn sanitize_catalog(
     opts: &RedactionOptions,
     resolve: impl Fn(u32) -> Option<Object>,
 ) -> CatalogScrub {
+    sanitize_catalog_with_actions(catalog, opts, false, resolve)
+}
+
+/// Scrub the catalog with optional preservation of non-JavaScript actions.
+pub(crate) fn sanitize_catalog_with_actions(
+    catalog: &HashMap<String, Object>,
+    opts: &RedactionOptions,
+    preserve_non_javascript_actions: bool,
+    resolve: impl Fn(u32) -> Option<Object>,
+) -> CatalogScrub {
     let mut out = catalog.clone();
     let mut roots: Vec<u32> = Vec::new();
     let mut counts = SanitizeCounts::default();
@@ -120,7 +130,7 @@ pub fn sanitize_catalog(
         }
     }
 
-    if opts.remove_javascript {
+    if opts.remove_javascript && !preserve_non_javascript_actions {
         for key in ["OpenAction", "AA"] {
             if let Some(o) = out.remove(key) {
                 collect_ref_ids(&o, &mut roots);
@@ -161,6 +171,82 @@ pub fn sanitize_catalog(
         removed_roots: roots,
         counts,
     }
+}
+
+/// Strip removable side data from an object and its inline children.
+pub(crate) fn sanitize_object(
+    object: &mut Object,
+    opts: &RedactionOptions,
+    preserve_non_javascript_actions: bool,
+    roots: &mut Vec<u32>,
+    counts: &mut SanitizeCounts,
+) -> bool {
+    let dict = match object {
+        Object::Dictionary(dict) | Object::Stream { dict, .. } => dict,
+        Object::Array(items) => {
+            let mut changed = false;
+            for item in items {
+                changed |= sanitize_object(item, opts, preserve_non_javascript_actions, roots, counts);
+            }
+            return changed;
+        },
+        _ => return false,
+    };
+
+    if opts.remove_javascript && dict.get("S").and_then(Object::as_name) == Some("JavaScript") {
+        collect_ref_ids(object, roots);
+        *object = Object::Null;
+        counts.javascript += 1;
+        return true;
+    }
+
+    let kind = dict.get("Type").and_then(Object::as_name);
+    let subtype = dict.get("Subtype").and_then(Object::as_name);
+    let page = matches!(kind, Some("Page" | "Pages"));
+    let form = subtype == Some("Form");
+    let annotation = kind == Some("Annot") || (subtype.is_some() && dict.contains_key("Rect"));
+    let field = dict.contains_key("FT") || (dict.contains_key("T") && dict.contains_key("Kids"));
+    let associated = page || form || annotation || matches!(kind, Some("Catalog" | "StructElem"));
+    let attachment = subtype == Some("FileAttachment");
+    let embedded = kind == Some("Filespec") || (dict.contains_key("EF") && dict.contains_key("F"));
+    let mut changed = false;
+    if opts.scrub_metadata && (page || form || subtype == Some("Image") || kind == Some("Catalog")) {
+        changed |= remove_keys(dict, &["Metadata", "PieceInfo", "Thumb"], roots, &mut counts.metadata_streams);
+    }
+    if opts.remove_javascript && !preserve_non_javascript_actions && (page || annotation || field) {
+        changed |= remove_keys(dict, &["AA"], roots, &mut counts.javascript);
+    }
+    if opts.remove_embedded_files {
+        if associated {
+            changed |= remove_keys(dict, &["AF"], roots, &mut counts.embedded_files);
+        }
+        if attachment {
+            changed |= remove_keys(dict, &["FS"], roots, &mut counts.embedded_files);
+        }
+        if embedded {
+            changed |= remove_keys(dict, &["EF", "RF"], roots, &mut counts.embedded_files);
+        }
+    }
+    for child in dict.values_mut() {
+        changed |= sanitize_object(child, opts, preserve_non_javascript_actions, roots, counts);
+    }
+    changed
+}
+
+fn remove_keys(
+    dict: &mut HashMap<String, Object>,
+    keys: &[&str],
+    roots: &mut Vec<u32>,
+    count: &mut usize,
+) -> bool {
+    let before = *count;
+    for &key in keys {
+        if let Some(value) = dict.remove(key) {
+            collect_ref_ids(&value, roots);
+            *count += 1;
+        }
+    }
+    *count != before
 }
 
 #[cfg(test)]

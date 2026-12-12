@@ -136,6 +136,32 @@ impl PyMayaDocument {
         Ok(PyBytes::new(py, &bytes))
     }
 
+    /// Rewrite side content using a callable and return the new PDF bytes.
+    fn anonymize_side_content<'py>(
+        &self,
+        py: Python<'py>,
+        replace: &Bound<'py, PyAny>,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        if !replace.is_callable() {
+            return Err(pyo3::exceptions::PyTypeError::new_err("replace must be callable"));
+        }
+        let mut callback_error = None;
+        let result = self.inner.try_anonymize_side_content(&mut |text| {
+            match replace.call1((text,)).and_then(|value| value.extract::<String>()) {
+                Ok(replacement) => Ok(replacement),
+                Err(error) => {
+                    callback_error = Some(error);
+                    Err(crate::Error::InvalidOperation("side-content callback failed".into()))
+                },
+            }
+        });
+        if let Some(error) = callback_error {
+            return Err(error);
+        }
+        let bytes = result.map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        Ok(PyBytes::new(py, &bytes))
+    }
+
     /// Return (x0, y0, x1, y1) in rotated, CropBox-relative display page space.
     fn page_rect(&self, page: usize) -> PyResult<crate::maya::geometry::PageRect> {
         self.inner.page_rect(page).map_err(|e| PyRuntimeError::new_err(e.to_string()))

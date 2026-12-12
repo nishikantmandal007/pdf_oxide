@@ -226,6 +226,14 @@ impl PdfDocument {
             crate::error::Error::InvalidPdf("Annotation is not a dictionary".to_string())
         })?;
 
+        self.parse_annotation_dict(dict)
+    }
+
+    /// Parse an annotation dictionary.
+    pub(crate) fn parse_annotation_dict(
+        &self,
+        dict: &std::collections::HashMap<String, Object>,
+    ) -> Result<Annotation> {
         // Get annotation type and subtype
         let annotation_type = dict
             .get("Type")
@@ -246,7 +254,7 @@ impl PdfDocument {
 
         // Get contents (text)
         let contents = dict.get("Contents").and_then(|c| match c {
-            Object::String(s) => Some(String::from_utf8_lossy(s).to_string()),
+            Object::String(s) => Some(crate::optional_content::decode_pdf_text_string(s)),
             _ => None,
         });
 
@@ -268,25 +276,25 @@ impl PdfDocument {
 
         // Get author/title (T field)
         let author = dict.get("T").and_then(|t| match t {
-            Object::String(s) => Some(String::from_utf8_lossy(s).to_string()),
+            Object::String(s) => Some(crate::optional_content::decode_pdf_text_string(s)),
             _ => None,
         });
 
         // Get creation date
         let creation_date = dict.get("CreationDate").and_then(|d| match d {
-            Object::String(s) => Some(String::from_utf8_lossy(s).to_string()),
+            Object::String(s) => Some(crate::optional_content::decode_pdf_text_string(s)),
             _ => None,
         });
 
         // Get modification date (M entry)
         let modification_date = dict.get("M").and_then(|d| match d {
-            Object::String(s) => Some(String::from_utf8_lossy(s).to_string()),
+            Object::String(s) => Some(crate::optional_content::decode_pdf_text_string(s)),
             _ => None,
         });
 
         // Get subject
         let subject = dict.get("Subj").and_then(|s| match s {
-            Object::String(s) => Some(String::from_utf8_lossy(s).to_string()),
+            Object::String(s) => Some(crate::optional_content::decode_pdf_text_string(s)),
             _ => None,
         });
 
@@ -496,16 +504,14 @@ impl PdfDocument {
             Some("Btn") => {
                 // Button field - determine if checkbox, radio, or push button
                 let ff = field_flags.unwrap_or(0);
-                // Bit 17 (0x10000): Radio buttons
-                // Bit 16 (0x8000): Push buttons
-                if ff & 0x10000 != 0 {
-                    // Radio button
+                use crate::writer::form_fields::ButtonFieldFlags;
+                let flags = ButtonFieldFlags::from_bits_truncate(ff);
+                if flags.contains(ButtonFieldFlags::PUSHBUTTON) {
+                    Some(WidgetFieldType::Button)
+                } else if flags.contains(ButtonFieldFlags::RADIO) {
                     Some(WidgetFieldType::Radio {
                         selected: appearance_state.clone(),
                     })
-                } else if ff & 0x8000 != 0 {
-                    // Push button
-                    Some(WidgetFieldType::Button)
                 } else {
                     // Checkbox
                     let checked = appearance_state
@@ -540,7 +546,7 @@ impl PdfDocument {
     /// Parse a string value from various PDF object types.
     fn parse_string_value(obj: Option<&Object>) -> Option<String> {
         match obj {
-            Some(Object::String(s)) => Some(String::from_utf8_lossy(s).to_string()),
+            Some(Object::String(s)) => Some(crate::optional_content::decode_pdf_text_string(s)),
             Some(Object::Name(n)) => Some(n.clone()),
             Some(Object::Integer(i)) => Some(i.to_string()),
             Some(Object::Real(f)) => Some(f.to_string()),

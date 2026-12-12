@@ -2,6 +2,8 @@
 //!
 //! Provides the DocumentEditor type for modifying PDF documents.
 
+mod side_content;
+
 use crate::document::PdfDocument;
 use crate::editor::form_fields::FormFieldWrapper;
 use crate::editor::resource_manager::ResourceManager;
@@ -4165,7 +4167,7 @@ impl DocumentEditor {
         };
 
         let all_source_ids = self.source.all_object_ids();
-        for obj_id in all_source_ids {
+        for &obj_id in &all_source_ids {
             if obj_id == 0 || written_ids.contains(&obj_id) {
                 continue;
             }
@@ -4218,7 +4220,12 @@ impl DocumentEditor {
             let new_objs: Vec<(u32, Object)> = self
                 .modified_objects
                 .iter()
-                .filter(|(&id, _)| !already_written.contains(&id))
+                .filter(|(&id, _)| {
+                    !already_written.contains(&id)
+                        && !self.redacted_orphan_ids.contains(&id)
+                        && (all_source_ids.binary_search(&id).is_err()
+                            || reachable_ids.as_ref().is_none_or(|ids| ids.contains(&id)))
+                })
                 .map(|(&id, obj)| (id, obj.clone()))
                 .collect();
             for (obj_id, obj) in new_objs {
@@ -6133,31 +6140,8 @@ impl DocumentEditor {
             // Regenerate the appearance from the new value so the flattened page
             // shows what was set, instead of baking the blank placeholder.
             if let Some(text) = self.modified_widget_text(&annotation) {
-                // Values with CJK/emoji glyphs the /DA font cannot render are
-                // regenerated with an embedded fallback font; pure-Latin values
-                // return None here and fall through to the plain /DA path.
-                if let Some(app) = self.regenerate_text_appearance_embedded(&annotation, &text)? {
-                    appearances.push(app);
-                    continue;
-                }
-                let mut updated = annotation.clone();
-                match updated.field_type {
-                    Some(crate::annotation_types::WidgetFieldType::Choice {
-                        ref options, ..
-                    }) => {
-                        let options = options.clone();
-                        updated.field_type =
-                            Some(crate::annotation_types::WidgetFieldType::Choice {
-                                options,
-                                selected: Some(text),
-                            });
-                    },
-                    _ => {
-                        updated.field_value = Some(text);
-                    },
-                }
-                if let Some(generated) = self.generate_widget_appearance(&updated)? {
-                    appearances.push(generated);
+                if let Some(appearance) = self.generate_updated_widget_appearance(&annotation, &text)? {
+                    appearances.push(appearance);
                     continue;
                 }
             }
@@ -6194,6 +6178,26 @@ impl DocumentEditor {
         }
 
         Ok(appearances)
+    }
+
+    fn generate_updated_widget_appearance(
+        &mut self,
+        annotation: &crate::annotations::Annotation,
+        text: &str,
+    ) -> Result<Option<AnnotationAppearance>> {
+        if let Some(appearance) = self.regenerate_text_appearance_embedded(annotation, text)? {
+            return Ok(Some(appearance));
+        }
+
+        let mut updated = annotation.clone();
+        if let Some(crate::annotation_types::WidgetFieldType::Choice { selected, .. }) =
+            updated.field_type.as_mut()
+        {
+            *selected = Some(text.to_owned());
+        } else {
+            updated.field_value = Some(text.to_owned());
+        }
+        self.generate_widget_appearance(&updated)
     }
 
     /// Look up the value set via `set_form_field_value` for the field that owns
@@ -7357,6 +7361,14 @@ impl DocumentEditor {
         &mut self,
         opts: crate::redaction::RedactionOptions,
     ) -> Result<crate::redaction::RedactionReport> {
+        self.sanitize_document_with_actions(opts, false)
+    }
+
+    fn sanitize_document_with_actions(
+        &mut self,
+        opts: crate::redaction::RedactionOptions,
+        preserve_non_javascript_actions: bool,
+    ) -> Result<crate::redaction::RedactionReport> {
         use std::collections::{HashSet, VecDeque};
 
         let catalog_ref = self
@@ -7383,11 +7395,14 @@ impl DocumentEditor {
             .ok_or_else(|| Error::InvalidPdf("Catalog is not a dictionary".to_string()))?
             .clone();
 
-        let scrub = crate::redaction::sanitize_catalog(&catalog_dict, &opts, |id| {
-            self.source.load_object(ObjectRef { id, gen: 0 }).ok()
-        });
-        let counts = scrub.counts;
-        let removed_roots = scrub.removed_roots.clone();
+        let scrub = crate::redaction::sanitize::sanitize_catalog_with_actions(
+            &catalog_dict,
+            &opts,
+            preserve_non_javascript_actions,
+            |id| self.source.load_object(ObjectRef { id, gen: 0 }).ok(),
+        );
+        let mut counts = scrub.counts;
+        let mut removed_roots = scrub.removed_roots;
 
         // Stage the scrubbed catalog and the cleared /Info first so the
         // post-scrub reachability set reflects them.
@@ -7397,7 +7412,22 @@ impl DocumentEditor {
             self.modified_info = Some(DocumentInfo::default());
         }
 
-        let reachable = self.collect_reachable_ids();
+        let mut reachable = self.collect_reachable_ids();
+        if opts.scrub_metadata || opts.remove_javascript || opts.remove_embedded_files {
+            let before = removed_roots.len();
+            for &id in &reachable {
+                let reference = ObjectRef::new(id, 0);
+                let Ok(mut object) = self.load_source_object(reference) else { continue };
+                if crate::redaction::sanitize::sanitize_object(
+                    &mut object, &opts, preserve_non_javascript_actions, &mut removed_roots, &mut counts,
+                ) {
+                    self.stage_object(id, object);
+                }
+            }
+            if before != removed_roots.len() {
+                reachable = self.collect_reachable_ids();
+            }
+        }
 
         // Expand the catalog-derived roots → full subtree, excluding
         // anything still reachable after the scrub (a genuinely shared

@@ -214,6 +214,24 @@ impl MayaDocument {
         Ok(output.document.source_bytes)
     }
 
+    /// Rewrite side content and return a garbage-collected PDF.
+    pub fn anonymize_side_content(&self, replace: &mut dyn FnMut(&str) -> String) -> Result<Vec<u8>> {
+        self.try_anonymize_side_content(&mut |text| Ok(replace(text)))
+    }
+
+    /// Rewrite side content with a fallible replacement.
+    pub(crate) fn try_anonymize_side_content(
+        &self,
+        replace: &mut dyn FnMut(&str) -> Result<String>,
+    ) -> Result<Vec<u8>> {
+        let mut editor = DocumentEditor::from_bytes(self.document.source_bytes.clone())?;
+        editor.anonymize_side_content(replace)?;
+        editor.save_to_bytes_with_options(SaveOptions {
+            compress: false,
+            ..SaveOptions::full_rewrite()
+        })
+    }
+
     fn next_generation(&self) -> Result<u64> {
         self.generation
             .checked_add(1)

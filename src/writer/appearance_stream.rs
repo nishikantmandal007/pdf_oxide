@@ -29,8 +29,9 @@
 //! ```
 
 use crate::annotation_types::{
-    AnnotationColor, CaretSymbol, LineEndingStyle, StampType, TextAnnotationIcon,
+    AnnotationColor, AnnotationSubtype, CaretSymbol, LineEndingStyle, StampType, TextAnnotationIcon,
 };
+use crate::annotations::Annotation;
 use crate::geometry::Rect;
 use crate::object::Object;
 use std::collections::HashMap;
@@ -61,6 +62,115 @@ impl AppearanceStreamBuilder {
             resources: HashMap::new(),
             matrix: None,
         }
+    }
+
+    /// Rebuild a supported annotation's appearance from its dictionary.
+    pub(crate) fn for_annotation(annotation: &Annotation) -> Option<Self> {
+        let [x1, y1, x2, y2] = annotation.rect?;
+        let rect = Rect::new(x1 as f32, y1 as f32, (x2 - x1) as f32, (y2 - y1) as f32);
+        let dict = annotation.raw_dict.as_ref()?;
+        let name = dict.get("Name").and_then(Object::as_name);
+        let color = |values: &[f64]| {
+            AnnotationColor::from_array(&values.iter().map(|&n| n as f32).collect::<Vec<_>>())
+        };
+        let stroke = annotation.color.as_deref().map(color);
+        let fill = annotation.interior_color.as_deref().map(color);
+        let opacity = annotation.opacity.unwrap_or(1.0) as f32;
+        let border = dict.get("BS").and_then(Object::as_dict).and_then(|bs| bs.get("W"));
+        let width = border.and_then(number).or(annotation.border.map(|b| b[2])).unwrap_or(1.0) as f32;
+        let stroke_or_black = || stroke.clone().unwrap_or_else(AnnotationColor::black);
+        let stroke_or_yellow = || stroke.clone().unwrap_or_else(AnnotationColor::yellow);
+
+        Some(match annotation.subtype_enum {
+            AnnotationSubtype::Text => {
+                let icon = name.map(TextAnnotationIcon::from_pdf_name).unwrap_or_default();
+                Self::for_text_note(rect, icon, stroke_or_yellow())
+            },
+            AnnotationSubtype::Highlight | AnnotationSubtype::Underline
+            | AnnotationSubtype::StrikeOut | AnnotationSubtype::Squiggly => {
+                let (draw, color): (fn(Rect, AnnotationColor, f32) -> Self, _) =
+                    match annotation.subtype_enum {
+                        AnnotationSubtype::Highlight => (Self::for_highlight, stroke_or_yellow()),
+                        AnnotationSubtype::Underline => (Self::for_underline, stroke_or_black()),
+                        AnnotationSubtype::StrikeOut => (Self::for_strikeout, stroke_or_black()),
+                        _ => (Self::for_squiggly, stroke_or_black()),
+                    };
+                Self::for_markup_quads(rect, annotation.quad_points.as_deref()?, |bounds| {
+                    draw(bounds, color.clone(), opacity)
+                })?
+            },
+            AnnotationSubtype::Stamp => {
+                let stamp = name.map(StampType::from_pdf_name).unwrap_or_default();
+                Self::for_stamp(rect, stamp, stroke_or_black())
+            },
+            AnnotationSubtype::Caret => {
+                let symbol = dict.get("Sy").and_then(Object::as_name)
+                    .map(CaretSymbol::from_pdf_name).unwrap_or_default();
+                Self::for_caret(rect, symbol, stroke_or_black())
+            },
+            AnnotationSubtype::Square => Self::for_rectangle(rect, stroke_or_black(), fill, width),
+            AnnotationSubtype::Circle => Self::for_circle(rect, stroke_or_black(), fill, width),
+            AnnotationSubtype::Line => {
+                let [x1, y1, x2, y2] = dict.get("L")?.as_array()?.as_slice() else { return None };
+                let endings = dict.get("LE").and_then(Object::as_array);
+                let ending = |index| {
+                    endings.and_then(|items| items.get(index)).and_then(Object::as_name)
+                        .map(LineEndingStyle::from_pdf_name).unwrap_or_default()
+                };
+                Self::for_line(
+                    (number(x1)?, number(y1)?),
+                    (number(x2)?, number(y2)?),
+                    stroke_or_black(), width, ending(0), ending(1),
+                )
+            },
+            AnnotationSubtype::Ink => {
+                let mut strokes = Vec::new();
+                for stroke in dict.get("InkList")?.as_array()? {
+                    let mut points = Vec::new();
+                    for point in stroke.as_array()?.chunks_exact(2) {
+                        points.push((number(&point[0])?, number(&point[1])?));
+                    }
+                    if !points.is_empty() {
+                        strokes.push(points);
+                    }
+                }
+                Self::for_ink(&strokes, stroke_or_black(), width)
+            },
+            _ => return None,
+        })
+    }
+
+    fn for_markup_quads(
+        rect: Rect,
+        quads: &[[f64; 8]],
+        draw: impl Fn(Rect) -> Self,
+    ) -> Option<Self> {
+        let mut builder = Self::new(Rect::new(0.0, 0.0, rect.width, rect.height));
+        for &[x1, y1, x2, y2, x3, y3, x4, y4] in quads {
+            let width = (x2 - x1).hypot(y2 - y1);
+            if width == 0.0 || !width.is_finite() {
+                return None;
+            }
+            let (a, b) = ((x2 - x1) / width, (y2 - y1) / width);
+            let height = a * (y3 - y1) - b * (x3 - x1);
+            if height == 0.0 || !height.is_finite() {
+                return None;
+            }
+            let (x, y) = if height > 0.0 {
+                (x1, y1)
+            } else if a * (x4 - x3) + b * (y4 - y3) > 0.0 {
+                (x3, y3)
+            } else {
+                (x4, y4)
+            };
+            let quad = draw(Rect::new(0.0, 0.0, width as f32, height.abs() as f32));
+            builder.resources.extend(quad.resources);
+            let (x, y) = (x - f64::from(rect.x), y - f64::from(rect.y));
+            builder.content.extend(format!("q\n{a} {b} {} {a} {x} {y} cm\n", -b).bytes());
+            builder.content.extend(quad.content);
+            builder.content.extend(b"Q\n");
+        }
+        Some(builder)
     }
 
     /// Create an appearance stream for a highlight annotation.
@@ -974,6 +1084,10 @@ impl AppearanceStreamBuilder {
     pub fn bbox(&self) -> Rect {
         self.bbox
     }
+}
+
+fn number(value: &Object) -> Option<f64> {
+    value.as_real().or_else(|| value.as_integer().map(|n| n as f64))
 }
 
 #[cfg(test)]
