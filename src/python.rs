@@ -106,47 +106,9 @@ impl PyMayaDocument {
     }
 
     /// Return every glyph the page shows, Form glyphs included, in execution order.
-    fn extract_glyphs<'py>(&self, py: Python<'py>, page: usize) -> PyResult<Bound<'py, pyo3::types::PyList>> {
+    fn extract_glyphs(&self, page: usize) -> PyResult<Vec<PyGlyph>> {
         let glyphs = self.inner.page_glyphs(page).map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-        let list = pyo3::types::PyList::empty(py);
-        for glyph in glyphs {
-            let dict = pyo3::types::PyDict::new(py);
-            let point = |p: crate::geometry::Point| (p.x, p.y);
-            let m = glyph.rendering_matrix;
-            dict.set_item("id", glyph.id.to_string())?;
-            dict.set_item("path", glyph.id.path.clone())?;
-            dict.set_item("operator", glyph.id.operator)?;
-            dict.set_item("string", glyph.id.string)?;
-            dict.set_item("offset", glyph.id.offset)?;
-            dict.set_item("len", glyph.id.len)?;
-            dict.set_item("forms", glyph.forms.iter().map(|r| r.map(|r| (r.id, r.gen))).collect::<Vec<_>>())?;
-            dict.set_item("code", glyph.code)?;
-            dict.set_item("bytes", PyBytes::new(py, &glyph.bytes))?;
-            dict.set_item("unicode", glyph.unicode)?;
-            dict.set_item("font_resource", glyph.font_resource)?;
-            dict.set_item("font_object", glyph.font_object.map(|r| (r.id, r.gen)))?;
-            dict.set_item("base_font", glyph.base_font)?;
-            dict.set_item("font_size", glyph.font_size)?;
-            dict.set_item("character_spacing", glyph.character_spacing)?;
-            dict.set_item("word_spacing", glyph.word_spacing)?;
-            dict.set_item("horizontal_scaling", glyph.horizontal_scaling)?;
-            dict.set_item("rise", glyph.rise)?;
-            dict.set_item("render_mode", glyph.render_mode)?;
-            dict.set_item("fill_space", glyph.fill.space)?;
-            dict.set_item("fill", glyph.fill.components)?;
-            dict.set_item("stroke_space", glyph.stroke.space)?;
-            dict.set_item("stroke", glyph.stroke.components)?;
-            dict.set_item("width", glyph.width)?;
-            dict.set_item("ascent", glyph.ascent)?;
-            dict.set_item("descent", glyph.descent)?;
-            dict.set_item("rendering_matrix", (m.a, m.b, m.c, m.d, m.e, m.f))?;
-            dict.set_item("origin", point(glyph.origin))?;
-            dict.set_item("quad", glyph.quad.map(point).to_vec())?;
-            dict.set_item("advance", glyph.advance)?;
-            dict.set_item("effective_size", glyph.effective_size)?;
-            list.append(dict)?;
-        }
-        Ok(list)
+        Ok(glyphs.into_iter().map(|glyph| PyGlyph { glyph }).collect())
     }
 
     /// Return (x0, y0, x1, y1) in rotated, CropBox-relative display page space.
@@ -179,6 +141,144 @@ fn maya_pdf_input_error(error: crate::Error) -> PyErr {
     match error {
         crate::Error::Io(error) => error.into(),
         _ => PyValueError::new_err(error.to_string()),
+    }
+}
+
+/// One glyph execution; attributes are converted only when read.
+#[pyclass(module = "pdf_oxide.pdf_oxide", name = "Glyph", frozen)]
+pub struct PyGlyph {
+    glyph: crate::maya::glyphs::GlyphRecord,
+}
+
+#[pymethods]
+impl PyGlyph {
+    #[getter]
+    fn id(&self) -> String {
+        self.glyph.id.to_string()
+    }
+    #[getter]
+    fn path(&self) -> Vec<usize> {
+        self.glyph.id.path.to_vec()
+    }
+    #[getter]
+    fn forms(&self) -> Vec<Option<(u32, u16)>> {
+        self.glyph.forms.iter().map(|r| r.map(|r| (r.id, r.gen))).collect()
+    }
+    #[getter]
+    fn operator(&self) -> usize {
+        self.glyph.id.operator
+    }
+    #[getter]
+    fn string(&self) -> usize {
+        self.glyph.id.string
+    }
+    #[getter]
+    fn offset(&self) -> usize {
+        self.glyph.id.offset
+    }
+    #[getter]
+    fn len(&self) -> usize {
+        self.glyph.id.len
+    }
+    #[getter]
+    fn code(&self) -> u32 {
+        self.glyph.code
+    }
+    #[getter]
+    fn bytes<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
+        PyBytes::new(py, &self.glyph.bytes())
+    }
+    #[getter]
+    fn unicode(&self) -> &str {
+        &self.glyph.unicode
+    }
+    #[getter]
+    fn font_resource(&self) -> &str {
+        &self.glyph.font_resource
+    }
+    #[getter]
+    fn font_object(&self) -> Option<(u32, u16)> {
+        self.glyph.font_object.map(|r| (r.id, r.gen))
+    }
+    #[getter]
+    fn base_font(&self) -> &str {
+        &self.glyph.base_font
+    }
+    #[getter]
+    fn font_size(&self) -> f32 {
+        self.glyph.font_size
+    }
+    #[getter]
+    fn character_spacing(&self) -> f32 {
+        self.glyph.character_spacing
+    }
+    #[getter]
+    fn word_spacing(&self) -> f32 {
+        self.glyph.word_spacing
+    }
+    #[getter]
+    fn horizontal_scaling(&self) -> f32 {
+        self.glyph.horizontal_scaling
+    }
+    #[getter]
+    fn rise(&self) -> f32 {
+        self.glyph.rise
+    }
+    #[getter]
+    fn render_mode(&self) -> u8 {
+        self.glyph.render_mode
+    }
+    #[getter]
+    fn fill_space(&self) -> &str {
+        &self.glyph.fill.space
+    }
+    #[getter]
+    fn fill(&self) -> Vec<f32> {
+        self.glyph.fill.components.clone()
+    }
+    #[getter]
+    fn stroke_space(&self) -> &str {
+        &self.glyph.stroke.space
+    }
+    #[getter]
+    fn stroke(&self) -> Vec<f32> {
+        self.glyph.stroke.components.clone()
+    }
+    #[getter]
+    fn width(&self) -> f32 {
+        self.glyph.width
+    }
+    #[getter]
+    fn ascent(&self) -> f32 {
+        self.glyph.ascent
+    }
+    #[getter]
+    fn descent(&self) -> f32 {
+        self.glyph.descent
+    }
+    #[getter]
+    fn rendering_matrix(&self) -> (f32, f32, f32, f32, f32, f32) {
+        let m = self.glyph.rendering_matrix;
+        (m.a, m.b, m.c, m.d, m.e, m.f)
+    }
+    #[getter]
+    fn origin(&self) -> (f32, f32) {
+        (self.glyph.origin.x, self.glyph.origin.y)
+    }
+    #[getter]
+    fn quad(&self) -> Vec<(f32, f32)> {
+        self.glyph.quad.iter().map(|p| (p.x, p.y)).collect()
+    }
+    #[getter]
+    fn advance(&self) -> f32 {
+        self.glyph.advance
+    }
+    #[getter]
+    fn effective_size(&self) -> f32 {
+        self.glyph.effective_size
+    }
+    fn __repr__(&self) -> String {
+        format!("Glyph({:?} {} at {:?})", &*self.glyph.unicode, self.glyph.id, (self.glyph.origin.x, self.glyph.origin.y))
     }
 }
 
@@ -8202,6 +8302,7 @@ fn pdf_oxide(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(get_log_level, m)?)?;
     m.add_function(wrap_pyfunction!(disable_logging, m)?)?;
     m.add_class::<PyMayaDocument>()?;
+    m.add_class::<PyGlyph>()?;
     m.add_class::<PyPdfDocument>()?;
     m.add_class::<PyPageCount>()?;
     m.add_class::<PyPdf>()?;

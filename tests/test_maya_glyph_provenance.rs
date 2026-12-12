@@ -31,7 +31,7 @@ fn glyphs(doc: &MayaDocument) -> Vec<GlyphRecord> {
 }
 
 fn text(glyphs: &[GlyphRecord]) -> String {
-    glyphs.iter().map(|g| g.unicode.as_str()).collect()
+    glyphs.iter().map(|g| &*g.unicode).collect()
 }
 
 fn close(a: f32, b: f32) -> bool {
@@ -101,8 +101,8 @@ fn test_each_form_invocation_has_its_own_identity() {
     );
     let glyphs = glyphs(&doc);
     assert_eq!(glyphs.len(), 2);
-    assert_eq!(glyphs[0].id.path, vec![2, 1]);
-    assert_eq!(glyphs[1].id.path, vec![6, 1]);
+    assert_eq!(*glyphs[0].id.path, [2, 1]);
+    assert_eq!(*glyphs[1].id.path, [6, 1]);
     assert_ne!(glyphs[0].id, glyphs[1].id);
     assert!(close(glyphs[0].origin.x, 20.0) && close(glyphs[1].origin.x, 310.0));
     assert!(close(glyphs[0].origin.y, 800.0 - 20.0) && close(glyphs[1].origin.y, 800.0 - 310.0));
@@ -271,4 +271,14 @@ fn test_stroke_colour_and_initial_components() {
     let glyph = &glyphs(&doc)[0];
     assert_eq!(glyph.fill.components, vec![0.0, 0.0, 0.0]);
     assert_eq!((glyph.stroke.space.as_str(), glyph.stroke.components.clone()), ("DeviceRGB", vec![1.0, 0.0, 0.0]));
+}
+
+#[test]
+fn test_direct_fonts_never_share_unicode_through_a_reused_address() {
+    let fonts: String = (0..25)
+        .map(|i| format!("/F{i} << /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding << /Differences [65 /{}] >> >> ", (b'B' + i as u8) as char))
+        .collect();
+    let content: String = (0..25).map(|i| format!("BT /F{i} 12 Tf 10 {} Td (A) Tj ET ", 10 + i * 14)).collect();
+    let doc = document(&format!("<< /Font << {fonts}>> >>"), content.as_bytes(), &[]);
+    assert_eq!(text(&glyphs(&doc)), "BCDEFGHIJKLMNOPQRSTUVWXYZ");
 }

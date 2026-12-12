@@ -11,7 +11,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use super::geometry::{PageGeometry, Quad};
 use super::standard_fonts;
@@ -32,7 +32,7 @@ use crate::{Error, PdfDocument, Result};
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct GlyphId {
     /// Operator index of each invoking `Do`, outermost first.
-    pub path: Vec<usize>,
+    pub path: Arc<[usize]>,
     /// Operator index within the stream that holds the glyph.
     pub operator: usize,
     /// Show-string index within the operator: the `TJ` element index, otherwise zero.
@@ -78,19 +78,17 @@ pub struct GlyphRecord {
     pub id: GlyphId,
     /// Form XObject invoked by each `Do` in `id.path`; glyphs with equal
     /// entries share the same Form bytes.
-    pub forms: Vec<Option<ObjectRef>>,
+    pub forms: Arc<[Option<ObjectRef>]>,
     /// Character code.
     pub code: u32,
-    /// Encoded bytes of the character code.
-    pub bytes: Vec<u8>,
     /// Unicode text for the code, U+FFFD when unmapped.
-    pub unicode: String,
+    pub unicode: Arc<str>,
     /// Font resource name used by `Tf`.
-    pub font_resource: String,
+    pub font_resource: Arc<str>,
     /// Font object, when indirect.
     pub font_object: Option<ObjectRef>,
     /// Font /BaseFont.
-    pub base_font: String,
+    pub base_font: Arc<str>,
     /// Text font size `Tfs`.
     pub font_size: f32,
     /// Character spacing `Tc`.
@@ -104,9 +102,9 @@ pub struct GlyphRecord {
     /// Text rendering mode `Tr`.
     pub render_mode: u8,
     /// Fill colour in effect.
-    pub fill: Color,
+    pub fill: Arc<Color>,
     /// Stroke colour in effect, used by render modes 1, 2, 5 and 6.
-    pub stroke: Color,
+    pub stroke: Arc<Color>,
     /// Horizontal displacement `w0` in glyph space units of the em.
     pub width: f32,
     /// Font ascent as a fraction of the em.
@@ -127,15 +125,51 @@ pub struct GlyphRecord {
     pub effective_size: f32,
 }
 
+impl GlyphRecord {
+    /// Encoded bytes of the character code.
+    pub fn bytes(&self) -> Vec<u8> {
+        self.code.to_be_bytes()[4 - self.id.len..].to_vec()
+    }
+}
+
+/// Fonts parsed for one document generation, shared by every page.
+#[derive(Default)]
+pub struct FontCache(Mutex<(u64, HashMap<ObjectRef, Arc<Font>>)>);
+
+impl fmt::Debug for FontCache {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("FontCache")
+    }
+}
+
 /// Execute a page's strict content and return every glyph in execution order.
 pub fn page_glyphs(
     document: &PdfDocument,
+    generation: u64,
+    fonts: &FontCache,
     content: &PageContent,
     geometry: &PageGeometry,
 ) -> Result<Vec<GlyphRecord>> {
-    let mut walker = Walker { document, geometry, fonts: HashMap::new(), forms: Vec::new(), glyphs: Vec::new() };
+    let mut cache = fonts.0.lock().unwrap_or_else(|poisoned| {
+        fonts.0.clear_poison();
+        let mut cache = poisoned.into_inner();
+        cache.1.clear();
+        cache
+    });
+    if cache.0 != generation {
+        *cache = (generation, HashMap::new());
+    }
+    let mut walker = Walker {
+        document,
+        geometry,
+        fonts: &mut cache.1,
+        unicode: HashMap::new(),
+        path: Arc::from([]),
+        forms: Arc::from([]),
+        glyphs: Vec::new(),
+    };
     let state = GraphicsState::default();
-    walker.stream(&content.stream, &mut Vec::new(), state)?;
+    walker.stream(&content.stream, state)?;
     Ok(walker.glyphs)
 }
 
@@ -149,7 +183,7 @@ struct TextState {
     leading: f32,
     rise: f32,
     render_mode: u8,
-    font: Option<(String, Option<ObjectRef>, Arc<Font>)>,
+    font: Option<(Arc<str>, Option<ObjectRef>, Arc<Font>)>,
     font_size: f32,
 }
 
@@ -173,8 +207,8 @@ impl Default for TextState {
 #[derive(Clone)]
 struct GraphicsState {
     ctm: Matrix,
-    fill: Color,
-    stroke: Color,
+    fill: Arc<Color>,
+    stroke: Arc<Color>,
     text: TextState,
 }
 
@@ -182,8 +216,8 @@ impl Default for GraphicsState {
     fn default() -> Self {
         Self {
             ctm: Matrix::identity(),
-            fill: Color::initial("DeviceGray"),
-            stroke: Color::initial("DeviceGray"),
+            fill: Arc::new(Color::initial("DeviceGray")),
+            stroke: Arc::new(Color::initial("DeviceGray")),
             text: TextState::default(),
         }
     }
@@ -199,21 +233,26 @@ enum Metrics {
     Standard { font: &'static str, base: &'static str },
 }
 
-struct Font {
+/// A parsed font and how its codes are measured.
+pub struct Font {
     info: Arc<FontInfo>,
+    base_font: Arc<str>,
     metrics: Metrics,
 }
 
 struct Walker<'a> {
     document: &'a PdfDocument,
     geometry: &'a PageGeometry,
-    fonts: HashMap<ObjectRef, Arc<Font>>,
-    forms: Vec<Option<ObjectRef>>,
+    fonts: &'a mut HashMap<ObjectRef, Arc<Font>>,
+    /// Keyed by font address; each entry holds its font so the address cannot be reused.
+    unicode: HashMap<(usize, u32), (Arc<Font>, Arc<str>)>,
+    path: Arc<[usize]>,
+    forms: Arc<[Option<ObjectRef>]>,
     glyphs: Vec<GlyphRecord>,
 }
 
 impl Walker<'_> {
-    fn stream(&mut self, stream: &ContentStream, path: &mut Vec<usize>, entry: GraphicsState) -> Result<()> {
+    fn stream(&mut self, stream: &ContentStream, entry: GraphicsState) -> Result<()> {
         let mut state = entry;
         let mut saved: Vec<GraphicsState> = Vec::new();
         let forms: HashMap<usize, usize> =
@@ -244,7 +283,7 @@ impl Walker<'_> {
                 Operator::Tr { render } => text.render_mode = *render,
                 Operator::Tf { font, size } => {
                     let (object, info) = self.font(&stream.resources, font)?;
-                    text.font = Some((font.clone(), object, info));
+                    text.font = Some((Arc::from(font.as_str()), object, info));
                     text.font_size = *size;
                 },
                 Operator::Td { tx, ty } => move_line(text, *tx, *ty),
@@ -258,22 +297,22 @@ impl Walker<'_> {
                 },
                 Operator::TStar => next_line(text),
                 Operator::Tj { text: bytes } => {
-                    self.show(&mut state, path, index, 0, bytes)?;
+                    self.show(&mut state, index, 0, bytes)?;
                 },
                 Operator::Quote { text: bytes } => {
                     next_line(&mut state.text);
-                    self.show(&mut state, path, index, 0, bytes)?;
+                    self.show(&mut state, index, 0, bytes)?;
                 },
                 Operator::DoubleQuote { word_space, char_space, text: bytes } => {
                     state.text.word_spacing = *word_space;
                     state.text.character_spacing = *char_space;
                     next_line(&mut state.text);
-                    self.show(&mut state, path, index, 0, bytes)?;
+                    self.show(&mut state, index, 0, bytes)?;
                 },
                 Operator::TJ { array } => {
                     for (element, item) in array.iter().enumerate() {
                         match item {
-                            TextElement::String(bytes) => self.show(&mut state, path, index, element, bytes)?,
+                            TextElement::String(bytes) => self.show(&mut state, index, element, bytes)?,
                             TextElement::Offset(amount) => {
                                 let text = &mut state.text;
                                 let tx = -amount / 1000.0 * text.font_size * text.horizontal_scaling;
@@ -283,30 +322,30 @@ impl Walker<'_> {
                     }
                 },
                 Operator::SetFillGray { gray } => {
-                    state.fill = Color { space: "DeviceGray".into(), components: vec![*gray] };
+                    state.fill = Arc::new(Color { space: "DeviceGray".into(), components: vec![*gray] });
                 },
                 Operator::SetFillRgb { r, g, b } => {
-                    state.fill = Color { space: "DeviceRGB".into(), components: vec![*r, *g, *b] };
+                    state.fill = Arc::new(Color { space: "DeviceRGB".into(), components: vec![*r, *g, *b] });
                 },
                 Operator::SetFillCmyk { c, m, y, k } => {
-                    state.fill = Color { space: "DeviceCMYK".into(), components: vec![*c, *m, *y, *k] };
+                    state.fill = Arc::new(Color { space: "DeviceCMYK".into(), components: vec![*c, *m, *y, *k] });
                 },
-                Operator::SetFillColorSpace { name } => state.fill = Color::initial(name),
+                Operator::SetFillColorSpace { name } => state.fill = Arc::new(Color::initial(name)),
                 Operator::SetFillColor { components } | Operator::SetFillColorN { components, .. } => {
-                    state.fill.components = components.clone();
+                    Arc::make_mut(&mut state.fill).components = components.clone();
                 },
                 Operator::SetStrokeGray { gray } => {
-                    state.stroke = Color { space: "DeviceGray".into(), components: vec![*gray] };
+                    state.stroke = Arc::new(Color { space: "DeviceGray".into(), components: vec![*gray] });
                 },
                 Operator::SetStrokeRgb { r, g, b } => {
-                    state.stroke = Color { space: "DeviceRGB".into(), components: vec![*r, *g, *b] };
+                    state.stroke = Arc::new(Color { space: "DeviceRGB".into(), components: vec![*r, *g, *b] });
                 },
                 Operator::SetStrokeCmyk { c, m, y, k } => {
-                    state.stroke = Color { space: "DeviceCMYK".into(), components: vec![*c, *m, *y, *k] };
+                    state.stroke = Arc::new(Color { space: "DeviceCMYK".into(), components: vec![*c, *m, *y, *k] });
                 },
-                Operator::SetStrokeColorSpace { name } => state.stroke = Color::initial(name),
+                Operator::SetStrokeColorSpace { name } => state.stroke = Arc::new(Color::initial(name)),
                 Operator::SetStrokeColor { components } | Operator::SetStrokeColorN { components, .. } => {
-                    state.stroke.components = components.clone();
+                    Arc::make_mut(&mut state.stroke).components = components.clone();
                 },
                 Operator::Do { .. } => {
                     if let Some(&form) = forms.get(&index) {
@@ -315,11 +354,11 @@ impl Walker<'_> {
                         inner.ctm = invocation.matrix.multiply(&state.ctm);
                         inner.text.matrix = Matrix::identity();
                         inner.text.line = Matrix::identity();
-                        path.push(index);
-                        self.forms.push(invocation.object);
-                        let result = self.stream(&invocation.stream, path, inner);
-                        self.forms.pop();
-                        path.pop();
+                        let outer = (self.path.clone(), self.forms.clone());
+                        self.path = outer.0.iter().copied().chain([index]).collect();
+                        self.forms = outer.1.iter().copied().chain([invocation.object]).collect();
+                        let result = self.stream(&invocation.stream, inner);
+                        (self.path, self.forms) = outer;
                         result?;
                     }
                 },
@@ -346,7 +385,7 @@ impl Walker<'_> {
             Some("Type3") => return Err(refuse("Type3 glyph space is not supported yet")),
             _ => return Err(refuse("unknown /Subtype")),
         };
-        let font = Arc::new(Font { info, metrics });
+        let font = Arc::new(Font { base_font: Arc::from(info.base_font.as_str()), info, metrics });
         if let Some(reference) = object {
             self.fonts.insert(reference, font.clone());
         }
@@ -407,7 +446,7 @@ impl Walker<'_> {
         Ok(Metrics::Standard { font, base })
     }
 
-    fn show(&mut self, state: &mut GraphicsState, path: &[usize], operator: usize, string: usize, bytes: &[u8]) -> Result<()> {
+    fn show(&mut self, state: &mut GraphicsState, operator: usize, string: usize, bytes: &[u8]) -> Result<()> {
         let text = &state.text;
         let (resource, object, font) = text.font.clone()
             .ok_or_else(|| Error::InvalidPdf("text shown before Tf".into()))?;
@@ -419,8 +458,7 @@ impl Walker<'_> {
         let mut matrix = text.matrix;
         let mut offset = 0;
         while offset < bytes.len() {
-            let code_bytes = &bytes[offset..offset + step];
-            let code = code_bytes.iter().fold(0u32, |acc, byte| acc << 8 | u32::from(*byte));
+            let code = bytes[offset..offset + step].iter().fold(0u32, |acc, byte| acc << 8 | u32::from(*byte));
             let width = glyph_width(&font, code)
                 .ok_or_else(|| Error::Unsupported(format!("font /{resource}: no width for code {code}")))?;
             let params = Matrix {
@@ -449,14 +487,16 @@ impl Walker<'_> {
             let pen = to_page.transform_point(pen.x, pen.y);
             let vertical = corner(0.0, 1.0);
             self.glyphs.push(GlyphRecord {
-                id: GlyphId { path: path.to_vec(), operator, string, offset, len: step },
+                id: GlyphId { path: self.path.clone(), operator, string, offset, len: step },
                 forms: self.forms.clone(),
                 code,
-                bytes: code_bytes.to_vec(),
-                unicode: unicode(info, code),
+                unicode: self.unicode.entry((Arc::as_ptr(&font) as usize, code))
+                    .or_insert_with(|| (font.clone(), Arc::from(unicode(info, code))))
+                    .1
+                    .clone(),
                 font_resource: resource.clone(),
                 font_object: object,
-                base_font: info.base_font.clone(),
+                base_font: font.base_font.clone(),
                 font_size: text.font_size,
                 character_spacing: text.character_spacing,
                 word_spacing: text.word_spacing,

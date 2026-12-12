@@ -18,6 +18,7 @@ const HEADER_SEARCH_LIMIT: usize = 8192;
 pub struct MayaDocument {
     document: PdfDocument,
     generation: u64,
+    fonts: super::glyphs::FontCache,
 }
 
 impl MayaDocument {
@@ -32,6 +33,7 @@ impl MayaDocument {
         Ok(Self {
             document: Self::parse(data)?,
             generation: 0,
+            fonts: Default::default(),
         })
     }
 
@@ -115,7 +117,7 @@ impl MayaDocument {
     pub fn page_glyphs(&self, page: usize) -> Result<Vec<super::glyphs::GlyphRecord>> {
         let content = self.page_content(page)?;
         let geometry = self.page_geometry(page)?;
-        super::glyphs::page_glyphs(&self.document, &content, &geometry)
+        super::glyphs::page_glyphs(&self.document, self.generation, &self.fonts, &content, &geometry)
     }
 
     /// Return coverage for the decoded page content and invoked Forms.

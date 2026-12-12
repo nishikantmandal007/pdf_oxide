@@ -248,6 +248,7 @@ from .pdf_oxide import (  # noqa: E402
     LineCap,
     LineJoin,
     MayaDocument,
+    Glyph,
     # OCR (always available as stub if feature is off)
     OcrConfig,
     OcrEngine,
@@ -290,6 +291,7 @@ __all__ = [
     "RenderedPixmap",
     "SeparationPlate",
     "MayaDocument",
+    "Glyph",
     "MAYA_API_VERSION",
     "PdfDocument",
     "AsyncPdfDocument",

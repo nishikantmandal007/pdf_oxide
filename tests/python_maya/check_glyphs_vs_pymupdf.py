@@ -23,7 +23,7 @@ for path in sorted(glob.glob(pattern)):
         for number, page in enumerate(document):
             totals["pages"] += 1
             started = time.perf_counter()
-            glyphs = [g for g in maya.extract_glyphs(number) if visible(g["unicode"])]
+            glyphs = [g for g in maya.extract_glyphs(number) if visible(g.unicode)]
             seconds["maya"] += time.perf_counter() - started
             started = time.perf_counter()
             reference = [
@@ -37,26 +37,26 @@ for path in sorted(glob.glob(pattern)):
             seconds["pymupdf"] += time.perf_counter() - started
             totals["reference"] += len(reference)
             totals["maya"] += len(glyphs)
-            totals["replacement"] += sum(g["unicode"] == "�" for g in glyphs)
+            totals["replacement"] += sum(g.unicode == "�" for g in glyphs)
             pool = collections.defaultdict(list)
             for g in glyphs:
-                pool[g["unicode"]].append(g)
+                pool[g.unicode].append(g)
             for char, (x, y), size in reference:
                 candidates = pool.get(char, [])
                 best = min(
                     range(len(candidates)),
-                    key=lambda i: max(abs(candidates[i]["origin"][0] - x), abs(candidates[i]["origin"][1] - y)),
+                    key=lambda i: max(abs(candidates[i].origin[0] - x), abs(candidates[i].origin[1] - y)),
                     default=None,
                 )
                 if best is None:
                     continue
                 g = candidates[best]
-                delta = max(abs(g["origin"][0] - x), abs(g["origin"][1] - y))
+                delta = max(abs(g.origin[0] - x), abs(g.origin[1] - y))
                 if delta <= TOLERANCE:
                     candidates.pop(best)
                     totals["matched"] += 1
                     worst = max(worst, delta)
-                    size_worst = max(size_worst, abs(g["effective_size"] - size))
+                    size_worst = max(size_worst, abs(g.effective_size - size))
 missing = totals["reference"] - totals["matched"]
 extra = totals["maya"] - totals["matched"]
 print(f"pages {totals['pages']}  pymupdf chars {totals['reference']}  maya glyphs {totals['maya']}  matched {totals['matched']}")
