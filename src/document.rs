@@ -20541,6 +20541,24 @@ impl PdfDocument {
         }
     }
 
+    /// Source at a referenced object for Maya's strict stream reader. An object
+    /// stored inside an object stream has no standalone source offset.
+    pub(crate) fn maya_object_source(&self, reference: ObjectRef) -> Result<Option<&[u8]>> {
+        use crate::xref::XRefEntryType;
+
+        let missing = || Error::ObjectNotFound(reference.id, reference.gen);
+        let entry = self.xref.get(reference.id).filter(|entry| entry.in_use)
+            .ok_or_else(missing)?;
+        match entry.entry_type {
+            XRefEntryType::Uncompressed if entry.generation == reference.gen => {
+                let offset = usize::try_from(entry.offset).map_err(|_| missing())?;
+                self.source_bytes.get(offset..).map(Some).ok_or_else(missing)
+            },
+            XRefEntryType::Compressed if reference.gen == 0 => Ok(None),
+            _ => Err(missing()),
+        }
+    }
+
     /// Look up a font from the per-document `font_cache`, parsing and inserting
     /// on a cache miss. Used by the page renderer so that `FontInfo::from_dict`
     /// (which decodes widths, CID maps, ToUnicode CMaps, and extracts embedded

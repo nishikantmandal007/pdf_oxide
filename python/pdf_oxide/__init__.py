@@ -220,6 +220,7 @@ from ._async import (  # noqa: E402
     AsyncPdfDocument,
 )
 from .pdf_oxide import (  # noqa: E402
+    MAYA_API_VERSION,
     VERSION,
     # v0.3.39 tables + primitives
     Align,
@@ -246,6 +247,7 @@ from .pdf_oxide import (  # noqa: E402
     LinearGradient,
     LineCap,
     LineJoin,
+    MayaDocument,
     # OCR (always available as stub if feature is off)
     OcrConfig,
     OcrEngine,
@@ -287,6 +289,8 @@ from .pdf_oxide import (  # noqa: E402
 __all__ = [
     "RenderedPixmap",
     "SeparationPlate",
+    "MayaDocument",
+    "MAYA_API_VERSION",
     "PdfDocument",
     "AsyncPdfDocument",
     "AsyncPdf",

@@ -65,7 +65,7 @@ pub fn set_max_ops_per_stream(limit: Option<usize>) -> Option<usize> {
 /// Current effective operator cap. Reads the override if set; otherwise
 /// returns [`MAX_OPERATORS`]. Internal hot-path helper.
 #[inline]
-fn effective_max_operators() -> usize {
+pub(crate) fn effective_max_operators() -> usize {
     let override_val = MAX_OPERATORS_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed);
     if override_val == 0 {
         MAX_OPERATORS
@@ -1966,7 +1966,7 @@ fn parse_operator_name(input: &[u8]) -> IResult<&[u8], &str> {
 /// Accepts `SmallVec<[Object; 6]>` to avoid heap allocation for the common case
 /// (most PDF operators have 0-6 operands). The operands are consumed and dropped
 /// after extraction.
-fn build_operator(name: &str, operands: SmallVec<[Object; 6]>) -> Operator {
+pub(crate) fn build_operator(name: &str, operands: SmallVec<[Object; 6]>) -> Operator {
     match name {
         // Text positioning
         "Td" => {

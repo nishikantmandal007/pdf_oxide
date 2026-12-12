@@ -21,7 +21,122 @@ use crate::extractors::forms::{
     FormField as RustFormField,
 };
 use crate::layout::{Color as RustColor, TextChar as RustTextChar};
+use crate::maya::{MayaDocument as RustMayaDocument, MAYA_API_VERSION};
 use crate::writer::{BlendMode as RustBlendMode, LineCap as RustLineCap, LineJoin as RustLineJoin};
+
+/// A parsed PDF session with a generation for tracking edits.
+#[pyclass(module = "pdf_oxide.pdf_oxide", name = "MayaDocument")]
+pub struct PyMayaDocument {
+    inner: RustMayaDocument,
+}
+
+#[pymethods]
+impl PyMayaDocument {
+    #[new]
+    fn new(path: PathBuf) -> PyResult<Self> {
+        Self::open(path)
+    }
+
+    /// Open a PDF from a path.
+    #[staticmethod]
+    fn open(path: PathBuf) -> PyResult<Self> {
+        let inner = RustMayaDocument::open(path).map_err(maya_pdf_input_error)?;
+        Ok(Self { inner })
+    }
+
+    /// Open a PDF from bytes.
+    #[staticmethod]
+    fn from_bytes(data: &Bound<'_, PyBytes>) -> PyResult<Self> {
+        let inner = RustMayaDocument::from_bytes(data.as_bytes().to_vec())
+            .map_err(maya_pdf_input_error)?;
+        Ok(Self { inner })
+    }
+
+    /// Whether this session contains a PDF.
+    fn is_pdf(&self) -> bool {
+        self.inner.is_pdf()
+    }
+
+    /// Whether this PDF is encrypted and still requires a password.
+    fn needs_pass(&self) -> bool {
+        self.inner.needs_pass()
+    }
+
+    /// Return the number of pages.
+    fn page_count(&self) -> PyResult<usize> {
+        self.inner.page_count().map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    }
+
+    /// Return the MediaBox as (llx, lly, urx, ury) in PDF user space.
+    fn page_media_box(&self, page: usize) -> PyResult<(f32, f32, f32, f32)> {
+        self.inner.page_media_box(page).map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    }
+
+    /// Return the effective CropBox as (llx, lly, urx, ury) in PDF user space.
+    fn page_crop_box(&self, page: usize) -> PyResult<(f32, f32, f32, f32)> {
+        self.inner.page_crop_box(page).map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    }
+
+    /// Return the clockwise page rotation in degrees, normalized to a quarter turn.
+    fn page_rotation(&self, page: usize) -> PyResult<i32> {
+        self.inner.page_rotation(page).map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    }
+
+    /// Return operator count, decoded bytes and coverage for the page and invoked Forms.
+    fn page_content_report<'py>(
+        &self,
+        py: Python<'py>,
+        page: usize,
+    ) -> PyResult<Bound<'py, pyo3::types::PyDict>> {
+        let report = self.inner.page_content_report(page)
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        let dict = pyo3::types::PyDict::new(py);
+        dict.set_item("operator_count", report.operator_count)?;
+        dict.set_item("bytes", report.bytes)?;
+        dict.set_item("bytes_consumed", report.bytes_consumed)?;
+        dict.set_item("coverage_ok", report.coverage_ok())?;
+        Ok(dict)
+    }
+
+    /// Return (a, b, c, d, e, f), mapping PDF user space to display page space.
+    /// Display space is rotated and relative to the top left of the effective CropBox.
+    fn page_transform(&self, page: usize) -> PyResult<(f32, f32, f32, f32, f32, f32)> {
+        let m = self.inner.page_transform(page).map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        Ok((m.a, m.b, m.c, m.d, m.e, m.f))
+    }
+
+    /// Return (x0, y0, x1, y1) in rotated, CropBox-relative display page space.
+    fn page_rect(&self, page: usize) -> PyResult<crate::maya::geometry::PageRect> {
+        self.inner.page_rect(page).map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    }
+
+    /// Return the generation of the current document state.
+    fn generation(&self) -> u64 {
+        self.inner.generation()
+    }
+
+    /// Install edited PDF bytes and advance the generation on success.
+    fn replace_bytes(&mut self, data: &Bound<'_, PyBytes>) -> PyResult<()> {
+        self.inner.replace_bytes(data.as_bytes().to_vec()).map_err(maya_pdf_input_error)
+    }
+}
+
+#[pymethods]
+impl PyMayaDocument {
+    /// Authenticate with a password. Unlocking advances the generation.
+    fn authenticate(&mut self, password: &str) -> PyResult<bool> {
+        self.inner
+            .authenticate(password.as_bytes())
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    }
+}
+
+fn maya_pdf_input_error(error: crate::Error) -> PyErr {
+    match error {
+        crate::Error::Io(error) => error.into(),
+        _ => PyValueError::new_err(error.to_string()),
+    }
+}
 
 /// Python wrapper for PdfDocument.
 ///
@@ -8042,6 +8157,7 @@ fn pdf_oxide(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(set_preserve_unmapped_glyphs, m)?)?;
     m.add_function(wrap_pyfunction!(get_log_level, m)?)?;
     m.add_function(wrap_pyfunction!(disable_logging, m)?)?;
+    m.add_class::<PyMayaDocument>()?;
     m.add_class::<PyPdfDocument>()?;
     m.add_class::<PyPageCount>()?;
     m.add_class::<PyPdf>()?;
@@ -8101,6 +8217,7 @@ fn pdf_oxide(m: &Bound<'_, PyModule>) -> PyResult<()> {
     #[cfg(feature = "barcodes")]
     m.add_function(pyo3::wrap_pyfunction!(generate_qr_svg, m)?)?;
     m.add("VERSION", env!("CARGO_PKG_VERSION"))?;
+    m.add("MAYA_API_VERSION", MAYA_API_VERSION)?;
     // Cryptographic-provider surface — exposes the
     // FIPS-validated AwsLcProvider as a runtime opt-in. Functions
     // (not classes) so callers don't need to instantiate Rust types.

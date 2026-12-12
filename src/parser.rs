@@ -482,7 +482,7 @@ fn parse_array(input: &[u8]) -> IResult<&[u8], Object> {
 /// - Dictionary is not properly closed with `>>`
 /// - A key is not a name
 /// - Values are malformed
-fn parse_dictionary(input: &[u8]) -> IResult<&[u8], Object> {
+pub(crate) fn parse_dictionary(input: &[u8]) -> IResult<&[u8], Object> {
     let mut dict = HashMap::new();
     let mut remaining = input;
 

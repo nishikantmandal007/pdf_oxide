@@ -175,6 +175,8 @@ pub mod parser_config;
 pub mod xref;
 pub mod xref_reconstruction;
 
+pub mod maya;
+
 // Stream decoders
 pub mod decoders;
 
