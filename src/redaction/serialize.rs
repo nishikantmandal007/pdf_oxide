@@ -34,6 +34,33 @@ fn is_literal_safe(s: &[u8]) -> bool {
 /// Append `s` as a PDF string object. Printable ASCII ⇒ literal `(…)`
 /// with `\`, `(`, `)` escaped (ISO 32000-1 §7.3.4.2); anything else ⇒
 /// hexadecimal `<…>` (§7.3.4.3) — binary-safe, never malformed.
+/// A PDF name token: `/` then the name, with `#xx` for every byte outside
+/// the regular characters and for delimiters and `#` (ISO 32000-1 §7.3.5).
+///
+/// Parsed names hold one char per name byte (the lexer decodes `#xx` to that
+/// byte's char), so a char up to U+00FF is written as that single byte and the
+/// name round-trips exactly. Larger chars, which only API-built names carry,
+/// are written as their UTF-8 bytes.
+pub(crate) fn pdf_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len() + 1);
+    out.push('/');
+    let mut utf8 = [0u8; 4];
+    for ch in name.chars() {
+        let bytes: &[u8] = match u8::try_from(u32::from(ch)) {
+            Ok(byte) => &[byte][..],
+            Err(_) => ch.encode_utf8(&mut utf8).as_bytes(),
+        };
+        for &byte in bytes {
+            if (0x21..=0x7E).contains(&byte) && !b"()<>[]{}/%#".contains(&byte) {
+                out.push(byte as char);
+            } else {
+                out.push_str(&format!("#{byte:02X}"));
+            }
+        }
+    }
+    out
+}
+
 pub(crate) fn write_pdf_string(output: &mut Vec<u8>, s: &[u8]) {
     if is_literal_safe(s) {
         output.push(b'(');
@@ -95,10 +122,10 @@ pub(crate) fn serialize_operator(output: &mut Vec<u8>, op: &Operator) {
             output.extend_from_slice(format!("{:.6} i\n", tolerance).as_bytes());
         },
         Operator::SetRenderingIntent { intent } => {
-            output.extend_from_slice(format!("/{} ri\n", intent).as_bytes());
+            output.extend_from_slice(format!("{} ri\n", pdf_name(intent)).as_bytes());
         },
         Operator::SetExtGState { dict_name } => {
-            output.extend_from_slice(format!("/{} gs\n", dict_name).as_bytes());
+            output.extend_from_slice(format!("{} gs\n", pdf_name(dict_name)).as_bytes());
         },
 
         // Path construction
@@ -176,7 +203,7 @@ pub(crate) fn serialize_operator(output: &mut Vec<u8>, op: &Operator) {
             output.extend_from_slice(format!("{:.6} TL\n", leading).as_bytes());
         },
         Operator::Tf { font, size } => {
-            output.extend_from_slice(format!("/{} {:.6} Tf\n", font, size).as_bytes());
+            output.extend_from_slice(format!("{} {:.6} Tf\n", pdf_name(font), size).as_bytes());
         },
         Operator::Tr { render } => {
             output.extend_from_slice(format!("{} Tr\n", render).as_bytes());
@@ -232,10 +259,10 @@ pub(crate) fn serialize_operator(output: &mut Vec<u8>, op: &Operator) {
 
         // Color space
         Operator::SetStrokeColorSpace { name } => {
-            output.extend_from_slice(format!("/{} CS\n", name).as_bytes());
+            output.extend_from_slice(format!("{} CS\n", pdf_name(name)).as_bytes());
         },
         Operator::SetFillColorSpace { name } => {
-            output.extend_from_slice(format!("/{} cs\n", name).as_bytes());
+            output.extend_from_slice(format!("{} cs\n", pdf_name(name)).as_bytes());
         },
         Operator::SetStrokeColor { components } => {
             for c in components {
@@ -254,7 +281,7 @@ pub(crate) fn serialize_operator(output: &mut Vec<u8>, op: &Operator) {
                 output.extend_from_slice(format!("{:.6} ", c).as_bytes());
             }
             if let Some(p) = name {
-                output.extend_from_slice(format!("/{} ", p).as_bytes());
+                output.extend_from_slice(format!("{} ", pdf_name(p)).as_bytes());
             }
             output.extend_from_slice(b"SCN\n");
         },
@@ -263,7 +290,7 @@ pub(crate) fn serialize_operator(output: &mut Vec<u8>, op: &Operator) {
                 output.extend_from_slice(format!("{:.6} ", c).as_bytes());
             }
             if let Some(p) = name {
-                output.extend_from_slice(format!("/{} ", p).as_bytes());
+                output.extend_from_slice(format!("{} ", pdf_name(p)).as_bytes());
             }
             output.extend_from_slice(b"scn\n");
         },
@@ -288,15 +315,15 @@ pub(crate) fn serialize_operator(output: &mut Vec<u8>, op: &Operator) {
 
         // XObject
         Operator::Do { name } => {
-            output.extend_from_slice(format!("/{} Do\n", name).as_bytes());
+            output.extend_from_slice(format!("{} Do\n", pdf_name(name)).as_bytes());
         },
 
         // Marked content
         Operator::BeginMarkedContent { tag } => {
-            output.extend_from_slice(format!("/{} BMC\n", tag).as_bytes());
+            output.extend_from_slice(format!("{} BMC\n", pdf_name(tag)).as_bytes());
         },
         Operator::BeginMarkedContentDict { tag, properties } => {
-            output.extend_from_slice(format!("/{} ", tag).as_bytes());
+            output.extend_from_slice(format!("{} ", pdf_name(tag)).as_bytes());
             serialize_object(output, properties);
             output.extend_from_slice(b" BDC\n");
         },
@@ -304,7 +331,7 @@ pub(crate) fn serialize_operator(output: &mut Vec<u8>, op: &Operator) {
 
         // Shading
         Operator::PaintShading { name } => {
-            output.extend_from_slice(format!("/{} sh\n", name).as_bytes());
+            output.extend_from_slice(format!("{} sh\n", pdf_name(name)).as_bytes());
         },
 
         // Inline image (BI…ID…EI)
@@ -318,7 +345,7 @@ pub(crate) fn serialize_operator(output: &mut Vec<u8>, op: &Operator) {
             keys.sort();
             for key in keys {
                 if let Some(value) = dict.get(key) {
-                    output.extend_from_slice(format!("/{} ", key).as_bytes());
+                    output.extend_from_slice(format!("{} ", pdf_name(key)).as_bytes());
                     serialize_object(output, value);
                     output.push(b'\n');
                 }
@@ -351,7 +378,7 @@ pub(crate) fn serialize_object(output: &mut Vec<u8>, obj: &Object) {
         },
         Object::Integer(i) => output.extend_from_slice(format!("{}", i).as_bytes()),
         Object::Real(r) => output.extend_from_slice(format!("{:.6}", r).as_bytes()),
-        Object::Name(n) => output.extend_from_slice(format!("/{}", n).as_bytes()),
+        Object::Name(n) => output.extend_from_slice(format!("{}", pdf_name(n)).as_bytes()),
         Object::String(s) => write_pdf_string(output, s),
         Object::Array(arr) => {
             output.push(b'[');
@@ -376,7 +403,7 @@ pub(crate) fn serialize_object(output: &mut Vec<u8>, obj: &Object) {
             keys.sort();
             for key in keys {
                 if let Some(value) = dict.get(key) {
-                    output.extend_from_slice(format!("/{} ", key).as_bytes());
+                    output.extend_from_slice(format!("{} ", pdf_name(key)).as_bytes());
                     serialize_object(output, value);
                 }
             }
@@ -400,6 +427,20 @@ mod tests {
 
     fn s(v: &[u8]) -> String {
         String::from_utf8(v.to_vec()).unwrap()
+    }
+
+    #[test]
+    fn names_escape_delimiters_and_non_printable_bytes() {
+        assert_eq!(pdf_name("F1"), "/F1");
+        assert_eq!(pdf_name("A B#(x)"), "/A#20B#23#28x#29");
+        assert_eq!(pdf_name("F\u{e9}"), "/F#E9");
+        assert_eq!(pdf_name("\u{5b8b}"), "/#E5#AE#8B");
+        let (_, parsed) = crate::lexer::token(b"/F#E9#2B1 ").unwrap();
+        let crate::lexer::Token::Name(parsed) = parsed else { panic!() };
+        assert_eq!(pdf_name(&parsed), "/F#E9+1");
+        let mut out = Vec::new();
+        serialize_operator(&mut out, &Operator::Do { name: "Im 1".into() });
+        assert_eq!(s(&out), "/Im#201 Do\n");
     }
 
     #[test]

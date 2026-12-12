@@ -108,7 +108,32 @@ impl PyMayaDocument {
     /// Return every glyph the page shows, Form glyphs included, in execution order.
     fn extract_glyphs(&self, page: usize) -> PyResult<Vec<PyGlyph>> {
         let glyphs = self.inner.page_glyphs(page).map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-        Ok(glyphs.into_iter().map(|glyph| PyGlyph { glyph }).collect())
+        let (instance, generation) = (self.inner.instance(), self.inner.generation());
+        Ok(glyphs.into_iter().map(|glyph| PyGlyph { glyph, instance, generation, page }).collect())
+    }
+
+    /// Remove exactly the given glyphs (page index -> glyphs) and return the
+    /// verified new PDF bytes. This document is unchanged; install the result
+    /// with `replace_bytes`. Glyphs from another document, an earlier
+    /// generation or another page than their key are refused.
+    fn remove_glyphs<'py>(
+        &self,
+        py: Python<'py>,
+        selection: std::collections::BTreeMap<usize, Vec<PyRef<'py, PyGlyph>>>,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        let generation = self.inner.generation();
+        let mut ids = std::collections::BTreeMap::new();
+        for (page, glyphs) in selection {
+            if glyphs.iter().any(|glyph| glyph.instance != self.inner.instance() || glyph.generation != generation) {
+                return Err(PyValueError::new_err("glyphs come from another document or an earlier generation"));
+            }
+            if glyphs.iter().any(|glyph| glyph.page != page) {
+                return Err(PyValueError::new_err(format!("a glyph listed under page {page} comes from another page")));
+            }
+            ids.insert(page, glyphs.iter().map(|glyph| glyph.glyph.id.clone()).collect());
+        }
+        let bytes = self.inner.remove_glyphs(&ids).map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        Ok(PyBytes::new(py, &bytes))
     }
 
     /// Return (x0, y0, x1, y1) in rotated, CropBox-relative display page space.
@@ -148,6 +173,9 @@ fn maya_pdf_input_error(error: crate::Error) -> PyErr {
 #[pyclass(module = "pdf_oxide.pdf_oxide", name = "Glyph", frozen)]
 pub struct PyGlyph {
     glyph: crate::maya::glyphs::GlyphRecord,
+    instance: u64,
+    generation: u64,
+    page: usize,
 }
 
 #[pymethods]

@@ -86,6 +86,10 @@ pub struct GlyphRecord {
     pub cid: u32,
     /// Unicode text for the code, U+FFFD when unmapped.
     pub unicode: Arc<str>,
+    /// Text matrix `Tm` at the start of this glyph (§9.4.2).
+    pub text_matrix: Matrix,
+    /// Text line matrix `Tlm` when this glyph was shown.
+    pub line_matrix: Matrix,
     /// Font resource name used by `Tf`; `None` when an ExtGState `/Font` set the font.
     pub font_resource: Option<Arc<str>>,
     /// Font object, when indirect.
@@ -615,6 +619,8 @@ impl Walker<'_> {
                 code,
                 cid,
                 unicode,
+                text_matrix: matrix,
+                line_matrix: text.line,
                 font_resource: resource.clone(),
                 font_object: object,
                 base_font: font.base_font.clone(),

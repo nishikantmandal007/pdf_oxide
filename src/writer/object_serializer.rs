@@ -254,33 +254,7 @@ impl ObjectSerializer {
     ///
     /// Names start with `/` and escape special characters with `#xx`.
     fn write_name<W: Write>(&self, w: &mut W, name: &str) -> std::io::Result<()> {
-        write!(w, "/")?;
-        for byte in name.bytes() {
-            match byte {
-                // Regular characters (no escaping needed)
-                b'!'
-                | b'"'
-                | b'$'..=b'&'
-                | b'\''..=b'.'
-                | b'0'..=b'9'
-                | b';'
-                | b'<'
-                | b'>'
-                | b'?'
-                | b'@'
-                | b'A'..=b'Z'
-                | b'^'..=b'z'
-                | b'|'
-                | b'~' => {
-                    w.write_all(&[byte])?;
-                },
-                // Characters that need escaping
-                _ => {
-                    write!(w, "#{:02X}", byte)?;
-                },
-            }
-        }
-        Ok(())
+        w.write_all(crate::redaction::serialize::pdf_name(name).as_bytes())
     }
 
     /// Write a PDF array.

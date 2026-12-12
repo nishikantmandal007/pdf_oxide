@@ -254,7 +254,7 @@ fn show_string(
 /// Emit the pruned survivors of one show as `BT`-context operators: each
 /// run gets an absolute `Tm` then a single `Tj` of its surviving bytes
 /// (no `TJ` deltas — kills the width/shift side channel, G2).
-fn emit_runs(out: &mut Vec<Operator>, res: &TextPruneResult) {
+pub(crate) fn emit_runs(out: &mut Vec<Operator>, res: &TextPruneResult) {
     for run in &res.runs {
         let [a, b, c, d, e, f] = run.anchor;
         out.push(Operator::Tm { a, b, c, d, e, f });

@@ -1896,7 +1896,12 @@ impl DocumentEditor {
     /// writer goes through this instead of the raw accessor — the one
     /// exception is `collect_reachable_ids`'s graph walk just above, which
     /// only inspects references and never emits bytes.
+    /// The object as the save will write it: a staged modification if there
+    /// is one, else the source object, decrypted for copying.
     fn load_source_object(&self, r: ObjectRef) -> Result<Object> {
+        if let Some(staged) = self.modified_objects.get(&r.id) {
+            return Ok(staged.clone());
+        }
         let obj = self.source.load_object(r)?;
         self.source.decrypt_stream_for_copy(obj, r)
     }
@@ -2872,10 +2877,11 @@ impl DocumentEditor {
                                         new_dict.insert("Contents".to_string(), contents_array);
                                     }
 
-                                    // Remove Redact annotations from /Annots array
-                                    // For now, we remove the entire /Annots array when applying redactions
-                                    // A more sophisticated implementation would only remove Redact subtypes
-                                    new_dict.remove("Annots");
+                                    // Applied /Redact annotations go; every other annotation stays.
+                                    match self.annots_without_redact(new_dict.get("Annots")) {
+                                        Some(annots) => new_dict.insert("Annots".to_string(), annots),
+                                        None => new_dict.remove("Annots"),
+                                    };
 
                                     final_page_obj = Object::Dictionary(new_dict);
                                 }
@@ -2917,7 +2923,12 @@ impl DocumentEditor {
                                         None => redacted_ref,
                                     };
                                     new_dict.insert("Contents".to_string(), contents_value);
-                                    new_dict.remove("Annots");
+                                    // Applied /Redact annotations go (§12.5.6.23); links,
+                                    // widgets and notes stay on the page.
+                                    match self.annots_without_redact(new_dict.get("Annots")) {
+                                        Some(annots) => new_dict.insert("Annots".to_string(), annots),
+                                        None => new_dict.remove("Annots"),
+                                    };
                                     final_page_obj = Object::Dictionary(new_dict);
                                 }
 
@@ -3902,6 +3913,11 @@ impl DocumentEditor {
                                         dict: HashMap::new(),
                                         data: redacted_bytes.clone().into(),
                                     };
+                                    let redacted_stream = if options.compress {
+                                        compress_stream_if_raw(redacted_stream)
+                                    } else {
+                                        redacted_stream
+                                    };
                                     let offset = writer.stream_position()?;
                                     let bytes = serialize_obj(
                                         &serializer,
@@ -4206,6 +4222,11 @@ impl DocumentEditor {
                 .map(|(&id, obj)| (id, obj.clone()))
                 .collect();
             for (obj_id, obj) in new_objs {
+                let obj = if options.compress {
+                    compress_stream_if_raw(obj)
+                } else {
+                    obj
+                };
                 let offset = writer.stream_position()?;
                 let bytes = serialize_obj(&serializer, obj_id, 0, &obj, &encryption_handler);
                 writer.write_all(&bytes)?;
@@ -7201,6 +7222,59 @@ impl DocumentEditor {
         }
         let fonts = self.build_page_font_metrics(src)?;
         let (bytes, rep) = redact_content_stream(&content, &rs, opts, &fonts)?;
+        self.stage_redacted_page_content(src, bytes);
+        Ok(rep)
+    }
+
+    /// A page's `/Annots` without its `/Redact` annotations, or `None` when
+    /// none remain.
+    fn annots_without_redact(&self, annots: Option<&Object>) -> Option<Object> {
+        let items = match annots? {
+            Object::Array(items) => items.clone(),
+            Object::Reference(r) => match self.load_source_object(*r).ok()? {
+                Object::Array(items) => items,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let is_redact = |item: &Object| {
+            let annot = match item {
+                Object::Reference(r) => self.load_source_object(*r).ok(),
+                other => Some(other.clone()),
+            };
+            annot.as_ref().and_then(Object::as_dict).and_then(|d| d.get("Subtype")).and_then(Object::as_name) == Some("Redact")
+        };
+        let kept: Vec<Object> = items.into_iter().filter(|item| !is_redact(item)).collect();
+        (!kept.is_empty()).then_some(Object::Array(kept))
+    }
+
+    /// The content stream ids of every source page except `src`.
+    fn other_pages_content_ids(&self, src: usize) -> std::collections::HashSet<u32> {
+        let mut ids = std::collections::HashSet::new();
+        for page in (0..self.original_page_count).filter(|&page| page != src) {
+            let contents = self.source.get_page_ref(page).ok()
+                .and_then(|r| self.source.load_object(r).ok())
+                .and_then(|page| page.as_dict().and_then(|d| d.get("Contents").cloned()));
+            match contents {
+                Some(Object::Reference(r)) => {
+                    ids.insert(r.id);
+                    if let Ok(Object::Array(parts)) = self.source.load_object(r) {
+                        ids.extend(parts.iter().filter_map(Object::as_reference).map(|r| r.id));
+                    }
+                },
+                Some(Object::Array(parts)) => ids.extend(parts.iter().filter_map(Object::as_reference).map(|r| r.id)),
+                _ => {},
+            }
+        }
+        ids
+    }
+
+    /// Stage `bytes` as the single new `/Contents` of source page `src` and
+    /// mark the original content streams as never-to-be-written, so the
+    /// pre-redaction bytes cannot survive even as orphans (#231 G6).
+    pub(crate) fn stage_redacted_page_content(&mut self, src: usize, bytes: Vec<u8>) {
+        // A stream another page also draws must still be written for that page.
+        let shared = self.other_pages_content_ids(src);
         // Record the original /Contents object ids so the save path
         // hard-drops them (G6) — the secret must not survive even as
         // an orphaned, GC-missed object.
@@ -7208,13 +7282,15 @@ impl DocumentEditor {
             if let Ok(page_obj) = self.source.load_object(page_ref) {
                 if let Some(d) = page_obj.as_dict() {
                     match d.get("Contents") {
-                        Some(Object::Reference(r)) => {
+                        Some(Object::Reference(r)) if !shared.contains(&r.id) => {
                             self.redacted_orphan_ids.insert(r.id);
                         },
                         Some(Object::Array(arr)) => {
                             for it in arr {
                                 if let Object::Reference(r) = it {
-                                    self.redacted_orphan_ids.insert(r.id);
+                                    if !shared.contains(&r.id) {
+                                        self.redacted_orphan_ids.insert(r.id);
+                                    }
                                 }
                             }
                         },
@@ -7223,10 +7299,40 @@ impl DocumentEditor {
                 }
             }
         }
+        // Applied /Redact annotations leave the page; they can carry the
+        // redacted text in /OverlayText or /Contents, so they are never written.
+        let annots = self.source.get_page_ref(src).ok()
+            .and_then(|r| self.source.load_object(r).ok())
+            .and_then(|page| page.as_dict().and_then(|d| d.get("Annots").cloned()));
+        let annots = match annots {
+            Some(Object::Reference(r)) => self.source.load_object(r).ok(),
+            other => other,
+        };
+        if let Some(Object::Array(items)) = annots {
+            for r in items.iter().filter_map(Object::as_reference) {
+                let subtype = self.source.load_object(r).ok()
+                    .and_then(|annot| annot.as_dict().and_then(|d| d.get("Subtype").and_then(|s| s.as_name().map(str::to_owned))));
+                if subtype.as_deref() == Some("Redact") {
+                    self.redacted_orphan_ids.insert(r.id);
+                }
+            }
+        }
         self.redacted_content.insert(src, bytes);
         self.apply_redactions_pages.insert(src);
         self.is_modified = true;
-        Ok(rep)
+    }
+
+    /// Stage a replacement for an existing object, written by the next save.
+    pub(crate) fn stage_object(&mut self, id: u32, object: Object) {
+        self.modified_objects.insert(id, object);
+        self.is_modified = true;
+    }
+
+    /// Stage a new object under a fresh id and return its reference.
+    pub(crate) fn stage_new_object(&mut self, object: Object) -> ObjectRef {
+        let id = self.allocate_object_id();
+        self.stage_object(id, object);
+        ObjectRef::new(id, 0)
     }
 
     /// Standalone document sanitization without geometric redaction

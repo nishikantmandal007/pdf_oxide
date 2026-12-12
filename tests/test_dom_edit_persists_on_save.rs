@@ -21,9 +21,28 @@ use pdf_oxide::api::PdfBuilder;
 use pdf_oxide::document::PdfDocument;
 use pdf_oxide::editor::DocumentEditor;
 
+/// Whether `needle` appears in the file's raw bytes or in any of its Flate
+/// streams once inflated (saved content streams are compressed).
 fn contains(haystack: &[u8], needle: &str) -> bool {
+    use std::io::Read;
     let needle = needle.as_bytes();
-    haystack.windows(needle.len()).any(|w| w == needle)
+    let found = |bytes: &[u8]| bytes.windows(needle.len()).any(|w| w == needle);
+    if found(haystack) {
+        return true;
+    }
+    let mut at = 0;
+    while let Some(start) = haystack[at..].windows(6).position(|w| w == b"stream").map(|i| at + i + 6) {
+        let body = start + haystack[start..].iter().take_while(|b| **b == b'\r' || **b == b'\n').count();
+        let Some(end) = haystack[body..].windows(9).position(|w| w == b"endstream").map(|i| body + i) else { break };
+        let mut inflated = Vec::new();
+        // A partly corrupt stream still counts: search whatever inflated.
+        let _ = flate2::read::ZlibDecoder::new(&haystack[body..end]).read_to_end(&mut inflated);
+        if found(&inflated) {
+            return true;
+        }
+        at = end + 9;
+    }
+    false
 }
 
 fn write_temp(bytes: &[u8], name: &str) -> std::path::PathBuf {

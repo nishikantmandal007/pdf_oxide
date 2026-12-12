@@ -3264,7 +3264,9 @@ fn parse_name_fast(data: &[u8], start: usize) -> (String, usize) {
     while i < data.len() && !is_whitespace_or_delimiter(data[i]) {
         i += 1;
     }
-    let name = String::from_utf8_lossy(&data[name_start..i]).to_string();
+    let raw = String::from_utf8_lossy(&data[name_start..i]);
+    // Decode #xx exactly as the lexer does, so both parse paths agree (§7.3.5).
+    let name = if raw.contains('#') { crate::lexer::decode_name_escapes(&raw) } else { raw.into_owned() };
     (name, i)
 }
 

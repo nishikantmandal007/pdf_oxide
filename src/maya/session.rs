@@ -5,7 +5,10 @@ use std::path::Path;
 use crate::{Error, PdfDocument, Result};
 
 use super::geometry::{PageGeometry, PageRect};
+use super::glyphs::{GlyphId, GlyphRecord};
 use super::stream::{PageContent, PageContentReport};
+use crate::editor::{DocumentEditor, SaveOptions};
+use std::collections::HashSet;
 
 // Match the core parser's search window for PDFs with a leading prefix.
 const HEADER_SEARCH_LIMIT: usize = 8192;
@@ -18,6 +21,7 @@ const HEADER_SEARCH_LIMIT: usize = 8192;
 pub struct MayaDocument {
     document: PdfDocument,
     generation: u64,
+    instance: u64,
     fonts: super::glyphs::FontCache,
 }
 
@@ -33,6 +37,10 @@ impl MayaDocument {
         Ok(Self {
             document: Self::parse(data)?,
             generation: 0,
+            instance: {
+                static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            },
             fonts: Default::default(),
         })
     }
@@ -130,6 +138,12 @@ impl MayaDocument {
         self.generation
     }
 
+    /// An id unique to this session among all sessions in the process; it
+    /// does not change when edited bytes are installed.
+    pub fn instance(&self) -> u64 {
+        self.instance
+    }
+
     /// Install edited PDF bytes and advance the generation on success.
     ///
     /// If parsing fails, the current document and generation remain available.
@@ -140,9 +154,87 @@ impl MayaDocument {
         Ok(())
     }
 
+    /// Remove exactly the selected glyphs and return the new PDF.
+    ///
+    /// One transaction: every page's shows are rewritten, the document is
+    /// saved as a garbage-collected full rewrite (no original content stream
+    /// survives), reopened, and every surviving glyph is checked to be
+    /// unchanged in text, font, size, colour and position. Any difference is
+    /// an error and no bytes are returned. This session is not modified.
+    pub fn remove_glyphs(&self, selection: &std::collections::BTreeMap<usize, Vec<GlyphId>>) -> Result<Vec<u8>> {
+        let pages = self.page_count()?;
+        let mut uses = super::redact::FormUses::default();
+        let mut contents = Vec::with_capacity(pages);
+        for page in 0..pages {
+            let content = self.page_content(page)?;
+            let page_ref = self.document.get_page_ref(page)?;
+            let page_dict = self.document.load_object(page_ref)?.as_dict().cloned().unwrap_or_default();
+            uses.count(&self.document, &page_dict, &content.stream);
+            contents.push(content);
+        }
+        let mut removals = Vec::with_capacity(selection.len());
+        for (&page, ids) in selection {
+            let content = contents.get(page).ok_or_else(|| Error::InvalidOperation(format!("no page {page}")))?;
+            let glyphs = self.page_glyphs(page)?;
+            let removed: HashSet<GlyphId> = ids.iter().cloned().collect();
+            let known: HashSet<&GlyphId> = glyphs.iter().map(|glyph| &glyph.id).collect();
+            if let Some(unknown) = removed.iter().find(|id| !known.contains(id)) {
+                return Err(Error::InvalidOperation(format!("page {page} has no glyph {unknown}")));
+            }
+            uses.count_affected(&content.stream, &removed);
+            removals.push((page, glyphs, removed));
+        }
+        let mut editor = DocumentEditor::from_bytes(self.document.source_bytes.clone())?;
+        for (page, glyphs, removed) in &removals {
+            super::redact::remove_from_page(&self.document, &mut editor, &mut uses, *page, &contents[*page].stream, glyphs, removed)?;
+        }
+        let output = Self::from_bytes(editor.save_to_bytes_with_options(SaveOptions::full_rewrite())?)?;
+        if output.page_count()? != pages {
+            return Err(Error::InvalidOperation("glyph removal changed the page count".into()));
+        }
+        let mut removed_on: Vec<Option<&HashSet<GlyphId>>> = vec![None; pages];
+        for (page, _, removed) in &removals {
+            removed_on[*page] = Some(removed);
+        }
+        for (page, removed) in removed_on.into_iter().enumerate() {
+            let before = self.page_glyphs(page)?;
+            let survivors = before.iter().filter(|glyph| removed.map_or(true, |removed| !removed.contains(&glyph.id)));
+            let actual = output.page_glyphs(page)?;
+            let mut count = 0;
+            for (expected, actual) in survivors.zip(&actual) {
+                count += 1;
+                if !unchanged(expected, actual) {
+                    return Err(Error::InvalidOperation(format!("glyph removal changed glyph {} on page {page}", expected.id)));
+                }
+            }
+            if count != actual.len() || before.len() - removed.map_or(0, HashSet::len) != count {
+                return Err(Error::InvalidOperation(format!("glyph removal changed the glyph count on page {page}")));
+            }
+        }
+        Ok(output.document.source_bytes)
+    }
+
     fn next_generation(&self) -> Result<u64> {
         self.generation
             .checked_add(1)
             .ok_or_else(|| Error::InvalidOperation("PDF session generation exhausted".to_string()))
     }
+}
+
+/// Whether a surviving glyph is drawn exactly as before: same text, font,
+/// size, colours, text state and rendering matrix (origin within 0.01pt).
+fn unchanged(a: &GlyphRecord, b: &GlyphRecord) -> bool {
+    let near = |x: f32, y: f32, tolerance: f32| (x - y).abs() <= tolerance;
+    let (m, n) = (&a.rendering_matrix, &b.rendering_matrix);
+    a.unicode == b.unicode
+        && a.base_font == b.base_font
+        && a.fill == b.fill
+        && a.stroke == b.stroke
+        && a.render_mode == b.render_mode
+        && near(a.font_size, b.font_size, 1e-3)
+        && near(a.horizontal_scaling, b.horizontal_scaling, 1e-4)
+        && near(a.rise, b.rise, 1e-3)
+        && near(m.a, n.a, 1e-3) && near(m.b, n.b, 1e-3) && near(m.c, n.c, 1e-3) && near(m.d, n.d, 1e-3)
+        && near(a.origin.x, b.origin.x, 0.01)
+        && near(a.origin.y, b.origin.y, 0.01)
 }

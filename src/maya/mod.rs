@@ -10,6 +10,7 @@
 pub mod geometry;
 pub mod cmap;
 pub mod glyphs;
+mod redact;
 mod standard_fonts;
 pub mod session;
 pub mod stream;
