@@ -10,7 +10,7 @@
 //! - `font_subsetter` - Subset fonts to reduce file size
 //! - `encoding` - Unicode encoding support for CID fonts
 
-mod adobe_glyph_list;
+pub(crate) mod adobe_glyph_list;
 /// CFF font encoding parser for extracting built-in encoding from CFF FontFile data.
 pub mod bundled;
 pub mod cff_encoding;

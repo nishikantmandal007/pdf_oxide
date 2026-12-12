@@ -41,7 +41,8 @@ impl Filter {
 
     pub fn content(self, data: &[u8], params: Option<&Dictionary>) -> Result<Vec<u8>> {
         let (end, decoded) = self.frame(data, params)?;
-        if end != data.len() && !(self.ascii() && data[end..].iter().copied().all(whitespace)) {
+        // Trailing whitespace (often an end-of-line counted in /Length) carries no content.
+        if !data[end..].iter().copied().all(whitespace) {
             return Err(decode_error("extra bytes following a content stream filter's EOD"));
         }
         let decoded = decoded.ok_or_else(|| decode_error("image filter on a content stream"))?;

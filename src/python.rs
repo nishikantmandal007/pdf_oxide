@@ -185,6 +185,10 @@ impl PyGlyph {
         self.glyph.code
     }
     #[getter]
+    fn cid(&self) -> u32 {
+        self.glyph.cid
+    }
+    #[getter]
     fn bytes<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
         PyBytes::new(py, &self.glyph.bytes())
     }
@@ -193,8 +197,8 @@ impl PyGlyph {
         &self.glyph.unicode
     }
     #[getter]
-    fn font_resource(&self) -> &str {
-        &self.glyph.font_resource
+    fn font_resource(&self) -> Option<&str> {
+        self.glyph.font_resource.as_deref()
     }
     #[getter]
     fn font_object(&self) -> Option<(u32, u16)> {

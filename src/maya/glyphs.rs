@@ -14,6 +14,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 
 use super::geometry::{PageGeometry, Quad};
+use super::cmap::{self, CMap};
 use super::standard_fonts;
 use super::stream::{named_resource, resolve, ContentStream, PageContent};
 use crate::content::{Matrix, Operator, TextElement};
@@ -81,10 +82,12 @@ pub struct GlyphRecord {
     pub forms: Arc<[Option<ObjectRef>]>,
     /// Character code.
     pub code: u32,
+    /// CID for composite fonts; the code itself for simple fonts.
+    pub cid: u32,
     /// Unicode text for the code, U+FFFD when unmapped.
     pub unicode: Arc<str>,
-    /// Font resource name used by `Tf`.
-    pub font_resource: Arc<str>,
+    /// Font resource name used by `Tf`; `None` when an ExtGState `/Font` set the font.
+    pub font_resource: Option<Arc<str>>,
     /// Font object, when indirect.
     pub font_object: Option<ObjectRef>,
     /// Font /BaseFont.
@@ -183,7 +186,7 @@ struct TextState {
     leading: f32,
     rise: f32,
     render_mode: u8,
-    font: Option<(Arc<str>, Option<ObjectRef>, Arc<Font>)>,
+    font: Option<(Option<Arc<str>>, Option<ObjectRef>, Arc<Font>)>,
     font_size: f32,
 }
 
@@ -225,17 +228,38 @@ impl Default for GraphicsState {
 
 /// How a font's codes are split and how wide each glyph is (§9.6.2, §9.7.4).
 enum Metrics {
-    /// Identity-H composite font: two-byte codes, CID = code, `/W` and `/DW`.
-    Composite,
+    /// Composite font: codes split and mapped to CIDs by its CMap; `/W` `/DW`,
+    /// and `/W2` `/DW2` in vertical mode.
+    Composite(Arc<CMap>),
     /// Simple font with `/Widths`; codes outside the range take `/MissingWidth`.
     Widths { first: u32, widths: Vec<f32>, missing: f32 },
     /// Standard-14 font without `/Widths`: Adobe AFM widths by glyph name.
     Standard { font: &'static str, base: &'static str },
+    /// Type3 font: `/Widths` and `/FontBBox` in the glyph space `/FontMatrix` maps to text space.
+    Type3 { first: u32, widths: Vec<f32>, matrix: Matrix, bbox: Option<[f32; 4]> },
+}
+
+impl Font {
+    fn vertical(&self) -> bool {
+        matches!(&self.metrics, Metrics::Composite(cmap) if cmap.wmode == 1)
+    }
+}
+
+/// The form of a font's `/ToUnicode` entry.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ToUnicode {
+    Absent,
+    /// A CMap stream, used exactly as written.
+    Stream,
+    /// The name `/Identity-H` or `/Identity-V`: not a valid ToUnicode, but
+    /// conforming readers (MuPDF, PDFium) read each code as its Unicode value.
+    Identity,
 }
 
 /// A parsed font and how its codes are measured.
 pub struct Font {
     info: Arc<FontInfo>,
+    to_unicode: ToUnicode,
     base_font: Arc<str>,
     metrics: Metrics,
 }
@@ -244,8 +268,9 @@ struct Walker<'a> {
     document: &'a PdfDocument,
     geometry: &'a PageGeometry,
     fonts: &'a mut HashMap<ObjectRef, Arc<Font>>,
-    /// Keyed by font address; each entry holds its font so the address cannot be reused.
-    unicode: HashMap<(usize, u32), (Arc<Font>, Arc<str>)>,
+    /// Keyed by font address, code and code length; each entry holds its font
+    /// so the address cannot be reused.
+    unicode: HashMap<(usize, u32, usize), (Arc<Font>, Arc<str>)>,
     path: Arc<[usize]>,
     forms: Arc<[Option<ObjectRef>]>,
     glyphs: Vec<GlyphRecord>,
@@ -281,9 +306,16 @@ impl Walker<'_> {
                 Operator::TL { leading } => text.leading = *leading,
                 Operator::Ts { rise } => text.rise = *rise,
                 Operator::Tr { render } => text.render_mode = *render,
+                Operator::SetExtGState { dict_name } => {
+                    if let Some((object, font, size)) = self.state_font(&stream.resources, dict_name)? {
+                        let text = &mut state.text;
+                        text.font = Some((None, object, font));
+                        text.font_size = size;
+                    }
+                },
                 Operator::Tf { font, size } => {
                     let (object, info) = self.font(&stream.resources, font)?;
-                    text.font = Some((Arc::from(font.as_str()), object, info));
+                    text.font = Some((Some(Arc::from(font.as_str())), object, info));
                     text.font_size = *size;
                 },
                 Operator::Td { tx, ty } => move_line(text, *tx, *ty),
@@ -315,8 +347,14 @@ impl Walker<'_> {
                             TextElement::String(bytes) => self.show(&mut state, index, element, bytes)?,
                             TextElement::Offset(amount) => {
                                 let text = &mut state.text;
-                                let tx = -amount / 1000.0 * text.font_size * text.horizontal_scaling;
-                                text.matrix = Matrix::translation(tx, 0.0).multiply(&text.matrix);
+                                let vertical = text.font.as_ref().is_some_and(|(_, _, font)| font.vertical());
+                                let shift = -amount / 1000.0 * text.font_size;
+                                let step = if vertical {
+                                    Matrix::translation(0.0, shift)
+                                } else {
+                                    Matrix::translation(shift * text.horizontal_scaling, 0.0)
+                                };
+                                text.matrix = step.multiply(&text.matrix);
                             },
                         }
                     }
@@ -370,22 +408,46 @@ impl Walker<'_> {
 
     fn font(&mut self, resources: &HashMap<String, Object>, name: &str) -> Result<(Option<ObjectRef>, Arc<Font>)> {
         let (value, object) = named_resource(self.document, resources, "Font", name)?;
+        self.load_font(value, object, name)
+    }
+
+    /// The font and size an ExtGState's `/Font [font size]` entry sets (§8.4.5), if any.
+    fn state_font(&mut self, resources: &HashMap<String, Object>, name: &str) -> Result<Option<(Option<ObjectRef>, Arc<Font>, f32)>> {
+        let (state, _) = named_resource(self.document, resources, "ExtGState", name)?;
+        let Some(entry) = state.as_dict().and_then(|dict| dict.get("Font")) else {
+            return Ok(None);
+        };
+        let invalid = || Error::InvalidPdf(format!("ExtGState /{name} /Font must be [font size]"));
+        let Object::Array(items) = resolve(self.document, entry)?.0 else { return Err(invalid()) };
+        let [font, size] = items.as_slice() else { return Err(invalid()) };
+        let size = self.number(Some(size)).map_err(|_| invalid())?;
+        let (value, object) = resolve(self.document, font)?;
+        let (object, font) = self.load_font(value, object, name)?;
+        Ok(Some((object, font, size)))
+    }
+
+    fn load_font(&mut self, value: Object, object: Option<ObjectRef>, name: &str) -> Result<(Option<ObjectRef>, Arc<Font>)> {
         if let Some(font) = object.and_then(|reference| self.fonts.get(&reference)) {
             return Ok((object, font.clone()));
         }
         let info = Arc::new(FontInfo::from_dict(&value, self.document)?);
         let dict = value.as_dict().ok_or_else(|| Error::InvalidPdf(format!("font /{name} is not a dictionary")))?;
         let refuse = |why: &str| Error::Unsupported(format!("font /{name}: {why}"));
-        if dict.contains_key("ToUnicode") && info.to_unicode.as_ref().and_then(|lazy| lazy.get()).is_none() {
+        let to_unicode = match self.resolved(dict.get("ToUnicode")).ok().flatten() {
+            Some(Object::Stream { .. }) => ToUnicode::Stream,
+            Some(Object::Name(name)) if name == "Identity-H" || name == "Identity-V" => ToUnicode::Identity,
+            _ => ToUnicode::Absent,
+        };
+        if to_unicode == ToUnicode::Stream && info.to_unicode.as_ref().and_then(|lazy| lazy.get()).is_none() {
             return Err(refuse("ToUnicode is present but unreadable"));
         }
         let metrics = match dict.get("Subtype").and_then(Object::as_name) {
             Some("Type0") => self.composite(dict).map_err(|why| refuse(&why))?,
             Some("Type1" | "MMType1" | "TrueType") => self.simple(dict, &info).map_err(|why| refuse(&why))?,
-            Some("Type3") => return Err(refuse("Type3 glyph space is not supported yet")),
+            Some("Type3") => self.type3(dict).map_err(|why| refuse(&why))?,
             _ => return Err(refuse("unknown /Subtype")),
         };
-        let font = Arc::new(Font { base_font: Arc::from(info.base_font.as_str()), info, metrics });
+        let font = Arc::new(Font { base_font: Arc::from(info.base_font.as_str()), to_unicode, info, metrics });
         if let Some(reference) = object {
             self.fonts.insert(reference, font.clone());
         }
@@ -397,33 +459,56 @@ impl Walker<'_> {
     }
 
     fn composite(&self, dict: &HashMap<String, Object>) -> std::result::Result<Metrics, String> {
-        match self.resolved(dict.get("Encoding"))? {
-            Some(Object::Name(name)) if name == "Identity-H" => {},
-            _ => return Err("only /Identity-H composite fonts are supported".into()),
-        }
+        let encoding = dict.get("Encoding").ok_or("Type0 font has no /Encoding")?;
+        let cmap = cmap::from_encoding(self.document, encoding).map_err(|e| e.to_string())?;
         let descendant = match self.resolved(dict.get("DescendantFonts"))? {
             Some(Object::Array(items)) if items.len() == 1 => self.resolved(items.first())?,
             _ => None,
         };
         match descendant.as_ref().and_then(Object::as_dict).and_then(|d| d.get("Subtype")).and_then(Object::as_name) {
-            Some("CIDFontType0" | "CIDFontType2") => Ok(Metrics::Composite),
+            Some("CIDFontType0" | "CIDFontType2") => Ok(Metrics::Composite(cmap)),
             _ => Err("missing or invalid descendant CIDFont".into()),
         }
     }
 
-    fn simple(&self, dict: &HashMap<String, Object>, info: &FontInfo) -> std::result::Result<Metrics, String> {
-        let number = |value: Option<Object>| match value {
+    fn number(&self, value: Option<&Object>) -> std::result::Result<f32, String> {
+        match self.resolved(value)? {
             Some(Object::Integer(n)) => Ok(n as f32),
             Some(Object::Real(n)) => Ok(n as f32),
             _ => Err("expected a number".to_string()),
-        };
-        if let Some(items) = self.resolved(dict.get("Widths"))? {
-            let Object::Array(items) = items else { return Err("/Widths is not an array".into()) };
-            let first = number(self.resolved(dict.get("FirstChar"))?)? as u32;
-            let widths = items.iter().map(|item| number(self.resolved(Some(item))?)).collect::<std::result::Result<_, _>>()?;
+        }
+    }
+
+    fn numbers(&self, value: Option<&Object>, count: Option<usize>) -> std::result::Result<Vec<f32>, String> {
+        let Some(Object::Array(items)) = self.resolved(value)? else { return Err("expected an array".into()) };
+        if count.is_some_and(|count| count != items.len()) {
+            return Err("array has the wrong length".into());
+        }
+        items.iter().map(|item| self.number(Some(item))).collect()
+    }
+
+    fn type3(&self, dict: &HashMap<String, Object>) -> std::result::Result<Metrics, String> {
+        let m = self.numbers(dict.get("FontMatrix"), Some(6)).map_err(|e| format!("/FontMatrix: {e}"))?;
+        let bbox = self.numbers(dict.get("FontBBox"), Some(4)).map_err(|e| format!("/FontBBox: {e}"))?;
+        let widths = self.numbers(dict.get("Widths"), None).map_err(|e| format!("/Widths: {e}"))?;
+        let first = self.number(dict.get("FirstChar")).map_err(|e| format!("/FirstChar: {e}"))? as u32;
+        let matrix = Matrix { a: m[0], b: m[1], c: m[2], d: m[3], e: m[4], f: m[5] };
+        let determinant = matrix.a * matrix.d - matrix.b * matrix.c;
+        if !determinant.is_finite() || determinant.abs() < 1e-12 {
+            return Err("/FontMatrix is singular".into());
+        }
+        // All zeros means "no assumptions about glyph sizes" (Table 112).
+        let bbox = (!bbox.iter().all(|&v| v == 0.0)).then(|| [bbox[0], bbox[1], bbox[2], bbox[3]]);
+        Ok(Metrics::Type3 { first, widths, matrix, bbox })
+    }
+
+    fn simple(&self, dict: &HashMap<String, Object>, info: &FontInfo) -> std::result::Result<Metrics, String> {
+        if dict.contains_key("Widths") {
+            let widths = self.numbers(dict.get("Widths"), None).map_err(|e| format!("/Widths: {e}"))?;
+            let first = self.number(dict.get("FirstChar")).map_err(|e| format!("/FirstChar: {e}"))? as u32;
             let descriptor = self.resolved(dict.get("FontDescriptor"))?;
             let missing = match descriptor.as_ref().and_then(Object::as_dict).and_then(|d| d.get("MissingWidth")) {
-                Some(value) => number(self.resolved(Some(value))?)?,
+                Some(value) => self.number(Some(value)).map_err(|e| format!("/MissingWidth: {e}"))?,
                 None => 0.0,
             };
             return Ok(Metrics::Widths { first, widths, missing });
@@ -451,49 +536,85 @@ impl Walker<'_> {
         let (resource, object, font) = text.font.clone()
             .ok_or_else(|| Error::InvalidPdf("text shown before Tf".into()))?;
         let info = &font.info;
-        let step = if matches!(font.metrics, Metrics::Composite) { 2 } else { 1 };
-        if bytes.len() % step != 0 {
-            return Err(Error::InvalidPdf(format!("show string for /{resource} is not a whole number of codes")));
-        }
+        let cmap = match &font.metrics {
+            Metrics::Composite(cmap) => Some(cmap.clone()),
+            _ => None,
+        };
+        let vertical = cmap.as_ref().is_some_and(|cmap| cmap.wmode == 1);
         let mut matrix = text.matrix;
         let mut offset = 0;
         while offset < bytes.len() {
-            let code = bytes[offset..offset + step].iter().fold(0u32, |acc, byte| acc << 8 | u32::from(*byte));
-            let width = glyph_width(&font, code)
-                .ok_or_else(|| Error::Unsupported(format!("font /{resource}: no width for code {code}")))?;
+            let (code, len, cid) = match &cmap {
+                Some(cmap) => {
+                    let code = cmap.decode(&bytes[offset..])
+                        .ok_or_else(|| Error::InvalidPdf(format!("font /{}: string ends inside a character code", resource_name(&resource))))?;
+                    (code.code, code.len, code.cid)
+                },
+                None => (u32::from(bytes[offset]), 1, u32::from(bytes[offset])),
+            };
+            let (width, glyph_units) = glyph_width(&font, cid)
+                .ok_or_else(|| Error::Unsupported(format!("font /{}: no width for code {code}", resource_name(&resource))))?;
+            let (shift, displacement) = if vertical {
+                let metrics = vertical_metrics(info, cid, width);
+                ((-metrics.v_x / 1000.0, -metrics.v_y / 1000.0), metrics.w1y / 1000.0)
+            } else {
+                ((0.0, 0.0), 0.0)
+            };
             let params = Matrix {
                 a: text.font_size * text.horizontal_scaling,
                 b: 0.0,
                 c: 0.0,
                 d: text.font_size,
-                e: 0.0,
-                f: text.rise,
+                e: shift.0 * text.font_size,
+                f: shift.1 * text.font_size + text.rise,
             };
             let rendering = params.multiply(&matrix).multiply(&state.ctm);
-            let word = step == 1 && code == 32;
-            let tx = (width * text.font_size + text.character_spacing + if word { text.word_spacing } else { 0.0 })
-                * text.horizontal_scaling;
-            let next = Matrix::translation(tx, 0.0).multiply(&matrix);
+            let word = len == 1 && code == 32;
+            let spacing = text.character_spacing + if word { text.word_spacing } else { 0.0 };
+            let next = if vertical {
+                Matrix::translation(0.0, displacement * text.font_size + spacing).multiply(&matrix)
+            } else {
+                Matrix::translation((width * text.font_size + spacing) * text.horizontal_scaling, 0.0).multiply(&matrix)
+            };
             let to_page = self.geometry.user_to_page;
             let corner = |x: f32, y: f32| {
                 let user = rendering.transform_point(x, y);
                 to_page.transform_point(user.x, user.y)
             };
             let origin = corner(0.0, 0.0);
-            let pen = Matrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: text.rise }
-                .multiply(&next)
-                .multiply(&state.ctm)
-                .transform_point(0.0, 0.0);
-            let pen = to_page.transform_point(pen.x, pen.y);
-            let vertical = corner(0.0, 1.0);
+            let pen_at = |m: &Matrix| {
+                let user = Matrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: text.rise }
+                    .multiply(m)
+                    .multiply(&state.ctm)
+                    .transform_point(0.0, 0.0);
+                to_page.transform_point(user.x, user.y)
+            };
+            let advance = distance(pen_at(&matrix), pen_at(&next));
+            let em = corner(0.0, 1.0);
+            let thousandths = Matrix { a: 0.001, b: 0.0, c: 0.0, d: 0.001, e: 0.0, f: 0.0 };
+            let (glyph_space, [left, low, right, high]) = match &font.metrics {
+                Metrics::Type3 { matrix, bbox: Some(bbox), .. } => (*matrix, [0.0, bbox[1], glyph_units, bbox[3]]),
+                Metrics::Type3 { bbox: None, .. } => (thousandths, [0.0, 0.0, width * 1000.0, 1000.0]),
+                _ => (thousandths, [0.0, info.descent * 1000.0, glyph_units, info.ascent * 1000.0]),
+            };
+            let corners = [(left, low), (right, low), (right, high), (left, high)];
+            let heights = corners.map(|(x, y)| glyph_space.transform_point(x, y).y);
+            let (descent, ascent) = heights.iter().fold((f32::MAX, f32::MIN), |(lo, hi), &y| (lo.min(y), hi.max(y)));
+            let outline = glyph_space.multiply(&rendering);
+            let glyph_corner = |x: f32, y: f32| {
+                let user = outline.transform_point(x, y);
+                to_page.transform_point(user.x, user.y)
+            };
+            let unicode = self.unicode.entry((Arc::as_ptr(&font) as usize, code, len))
+                .or_insert_with(|| (font.clone(), Arc::from(unicode(&font, cmap.as_deref(), code, cid, &bytes[offset..offset + len]))))
+                .1
+                .clone();
             self.glyphs.push(GlyphRecord {
-                id: GlyphId { path: self.path.clone(), operator, string, offset, len: step },
+                id: GlyphId { path: self.path.clone(), operator, string, offset, len },
                 forms: self.forms.clone(),
                 code,
-                unicode: self.unicode.entry((Arc::as_ptr(&font) as usize, code))
-                    .or_insert_with(|| (font.clone(), Arc::from(unicode(info, code))))
-                    .1
-                    .clone(),
+                cid,
+                unicode,
                 font_resource: resource.clone(),
                 font_object: object,
                 base_font: font.base_font.clone(),
@@ -506,21 +627,16 @@ impl Walker<'_> {
                 fill: state.fill.clone(),
                 stroke: state.stroke.clone(),
                 width,
-                ascent: info.ascent,
-                descent: info.descent,
+                ascent,
+                descent,
                 rendering_matrix: rendering,
                 origin,
-                quad: [
-                    corner(0.0, info.descent),
-                    corner(width, info.descent),
-                    corner(width, info.ascent),
-                    corner(0.0, info.ascent),
-                ],
-                advance: distance(origin, pen),
-                effective_size: distance(origin, vertical),
+                quad: corners.map(|(x, y)| glyph_corner(x, y)),
+                advance,
+                effective_size: distance(origin, em),
             });
             matrix = next;
-            offset += step;
+            offset += len;
         }
         state.text.matrix = matrix;
         Ok(())
@@ -539,18 +655,94 @@ fn next_line(text: &mut TextState) {
 
 /// A present ToUnicode entry is used exactly as written (§9.10.2); only codes
 /// it does not map fall back to the font's other encodings.
-fn unicode(info: &FontInfo, code: u32) -> String {
-    let mapped = info.to_unicode.as_ref().and_then(|lazy| lazy.get())
+/// ToUnicode stream (verbatim), else a simple font's `/Differences` glyph name
+/// through the Adobe Glyph List, else Unicode-keyed CMap, else the Adobe
+/// collection table by CID, else the embedded TrueType cmap by GID, else the
+/// font's own encodings by CID (§9.10.2).
+/// A `/ToUnicode` that is not a stream is invalid and ignored.
+fn unicode(font: &Font, cmap: Option<&CMap>, code: u32, cid: u32, bytes: &[u8]) -> String {
+    let info = &font.info;
+    if font.to_unicode == ToUnicode::Identity {
+        if let Some(text) = char::from_u32(code).filter(|c| !c.is_control()) {
+            return text.to_string();
+        }
+    }
+    let mapped = (font.to_unicode == ToUnicode::Stream).then(|| info.to_unicode.as_ref().and_then(|lazy| lazy.get())).flatten()
         .and_then(|cmap| cmap.get(&code).map(|text| text.into_owned()));
-    mapped.or_else(|| info.char_to_unicode(code)).unwrap_or_else(|| "\u{FFFD}".to_string())
+    if let Some(text) = mapped {
+        return text;
+    }
+    if cmap.is_none() {
+        let named = u8::try_from(code).ok().and_then(|byte| info.diff_glyph_names.get(&byte));
+        if let Some(text) = named.and_then(|name| glyph_name_unicode(name)) {
+            return text;
+        }
+    }
+    if let Some(cmap) = cmap {
+        if let Some(text) = cmap.unicode_form().and_then(|form| form.text(bytes)) {
+            return text;
+        }
+        let ordered = info.cid_system_info.as_ref()
+            .and_then(|system| cmap::collection_unicode(&system.registry, &system.ordering, cid));
+        if let Some(text) = ordered {
+            return text;
+        }
+        let glyph = u16::try_from(cid).ok().map(|cid| info.cid_to_gid_map.as_ref().map_or(cid, |map| map.get_gid(cid)));
+        if let Some(text) = glyph.and_then(|gid| info.truetype_cmap()?.get_unicode(gid)) {
+            return text.to_string();
+        }
+    }
+    info.char_to_unicode(code).unwrap_or_else(|| "\u{FFFD}".to_string())
 }
 
-fn glyph_width(font: &Font, code: u32) -> Option<f32> {
+/// Unicode for a glyph name by the Adobe Glyph List specification: drop any
+/// suffix after the first period, split ligatures on underscores, and map each
+/// component exactly (AGL entry, `uniXXXX...` or `uXXXX[XX]`), else nothing.
+fn glyph_name_unicode(name: &str) -> Option<String> {
+    let base = name.split('.').next().filter(|base| !base.is_empty())?;
+    let mut text = String::new();
+    for part in base.split('_') {
+        if let Some(&c) = crate::fonts::adobe_glyph_list::ADOBE_GLYPH_LIST.get(part) {
+            text.push(c);
+        } else if let Some(hex) = part.strip_prefix("uni").filter(|h| !h.is_empty() && h.len() % 4 == 0) {
+            for chunk in hex.as_bytes().chunks(4) {
+                let unit = std::str::from_utf8(chunk).ok().filter(|t| t.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_lowercase()))?;
+                let value = u32::from_str_radix(unit, 16).ok().filter(|v| !(0xD800..=0xDFFF).contains(v))?;
+                text.push(char::from_u32(value)?);
+            }
+        } else if let Some(hex) = part.strip_prefix('u').filter(|h| (4..=6).contains(&h.len())) {
+            let digits = hex.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_lowercase());
+            let value = u32::from_str_radix(hex, 16).ok().filter(|_| digits)?;
+            text.push(char::from_u32(value).filter(|_| !(0xD800..=0xDFFF).contains(&value))?);
+        } else {
+            return None;
+        }
+    }
+    Some(text)
+}
+
+/// Vertical metrics for a CID (§9.7.4.3): `/W2`, else `/DW2` with `v_x = w0 / 2`.
+fn vertical_metrics(info: &FontInfo, cid: u32, width: f32) -> crate::fonts::font_dict::VerticalMetrics {
+    let explicit = u16::try_from(cid).ok()
+        .and_then(|cid| info.cid_vertical_metrics.as_ref().and_then(|metrics| metrics.get(&cid)).copied());
+    explicit.unwrap_or(crate::fonts::font_dict::VerticalMetrics {
+        v_x: width * 1000.0 / 2.0,
+        ..info.cid_default_vertical_metrics
+    })
+}
+
+/// Advance per unit font size in text space, and the width in glyph space units.
+fn glyph_width(font: &Font, code: u32) -> Option<(f32, f32)> {
     let width = match &font.metrics {
-        Metrics::Composite => {
+        Metrics::Type3 { first, widths, matrix, .. } => {
+            let width = code.checked_sub(*first).and_then(|index| widths.get(index as usize)).copied().unwrap_or(0.0);
+            return Some((width * matrix.a, width));
+        },
+        Metrics::Composite(_) => {
             let info = &font.info;
             let default = if info.has_explicit_dw { info.cid_default_width } else { 1000.0 };
-            info.cid_widths.as_ref().and_then(|widths| widths.get(&(code as u16)).copied()).unwrap_or(default)
+            let explicit = u16::try_from(code).ok().and_then(|cid| info.cid_widths.as_ref().and_then(|widths| widths.get(&cid)).copied());
+            explicit.unwrap_or(default)
         },
         Metrics::Widths { first, widths, missing } => {
             code.checked_sub(*first).and_then(|index| widths.get(index as usize)).copied().unwrap_or(*missing)
@@ -562,7 +754,11 @@ fn glyph_width(font: &Font, code: u32) -> Option<f32> {
             standard_fonts::width(name, glyph)?
         },
     };
-    Some(width / 1000.0)
+    Some((width / 1000.0, width))
+}
+
+fn resource_name(resource: &Option<Arc<str>>) -> &str {
+    resource.as_deref().unwrap_or("(ExtGState /Font)")
 }
 
 fn distance(a: Point, b: Point) -> f32 {

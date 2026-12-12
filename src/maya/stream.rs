@@ -395,7 +395,7 @@ impl Balance {
     }
 }
 
-fn decode(document: &PdfDocument, stream: Object, reference: Option<ObjectRef>) -> Result<Vec<u8>> {
+pub(super) fn decode(document: &PdfDocument, stream: Object, reference: Option<ObjectRef>) -> Result<Vec<u8>> {
     let Object::Stream { dict, data } = &stream else {
         return Err(decode_error("expected a PDF content stream"));
     };
