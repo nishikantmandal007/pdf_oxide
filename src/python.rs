@@ -203,6 +203,60 @@ impl PyMayaDocument {
         Ok((PyBytes::new(py, &bytes), flags))
     }
 
+    /// Replace glyph spans and return the PDF bytes and replacement report.
+    fn replace_glyphs<'py>(
+        &self,
+        py: Python<'py>,
+        selection: std::collections::BTreeMap<usize, Vec<(Vec<PyRef<'py, PyGlyph>>, String)>>,
+    ) -> PyResult<(Bound<'py, PyBytes>, Bound<'py, pyo3::types::PyDict>)> {
+        use crate::maya::{FontChoice, Replacement, ReplacementKind};
+        use pyo3::types::PyDict;
+
+        let mut replacements = std::collections::BTreeMap::new();
+        for (page, spans) in selection {
+            let mut page_replacements = Vec::with_capacity(spans.len());
+            for (glyphs, fake) in spans {
+                let affected = self.removal_ids([(page, glyphs)].into())?
+                    .remove(&page).unwrap_or_default();
+                page_replacements.push(Replacement { affected, fake });
+            }
+            replacements.insert(page, page_replacements);
+        }
+        let (bytes, report) = self.inner.replace_glyphs(&replacements)
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        let entries = report.entries.into_iter().map(|entry| {
+            let dict = PyDict::new(py);
+            dict.set_item("page", entry.page)?;
+            dict.set_item("slot", entry.slot)?;
+            dict.set_item("container", entry.container)?;
+            dict.set_item("direction", entry.direction)?;
+            let kind = match entry.kind {
+                ReplacementKind::Layout(risk) => format!("{risk:?}"),
+                kind => format!("{kind:?}"),
+            };
+            dict.set_item("kind", kind)?;
+            Ok(dict)
+        }).collect::<PyResult<Vec<_>>>()?;
+        let font_choices = PyDict::new(py);
+        for (name, choice) in [
+            ("embedded", FontChoice::Embedded),
+            ("exact_system", FontChoice::ExactSystem),
+            ("substitute", FontChoice::Substitute),
+        ] {
+            font_choices.set_item(name, report.font_choices.get(&choice).copied().unwrap_or(0))?;
+        }
+        let result = PyDict::new(py);
+        result.set_item("slots_replaced", report.slots_replaced)?;
+        result.set_item("single_line_units", report.single_line_units)?;
+        result.set_item("multi_line_units", report.multi_line_units)?;
+        result.set_item("slots_removed", report.slots_removed)?;
+        result.set_item("selected_glyphs_verified", report.selected_glyphs_verified)?;
+        result.set_item("font_choices", font_choices)?;
+        result.set_item("entries", entries)?;
+        result.set_item("font_scrub_flags", report.font_scrub_flags)?;
+        Ok((PyBytes::new(py, &bytes), result))
+    }
+
     /// Rewrite side content using a callable and return the new PDF bytes.
     fn anonymize_side_content<'py>(
         &self,

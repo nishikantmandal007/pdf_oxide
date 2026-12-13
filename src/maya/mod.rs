@@ -12,12 +12,14 @@ pub mod cmap;
 pub mod glyphs;
 pub mod layout;
 mod redact;
+mod replace;
 pub(crate) mod standard_fonts;
 pub mod session;
 pub mod stream;
 pub mod trace;
 
 pub use crate::redaction::font_scrub::{FontScrubFlag, RemovalReport};
+pub use replace::{FontChoice, Replacement, ReplacementEntry, ReplacementKind, ReplacementReport};
 pub use session::MayaDocument;
 
 /// Version of the Maya-specific API.

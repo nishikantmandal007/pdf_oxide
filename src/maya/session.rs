@@ -9,7 +9,8 @@ use super::glyphs::{GlyphId, GlyphRecord};
 use super::stream::{PageContent, PageContentReport};
 use crate::editor::{DocumentEditor, SaveOptions};
 use crate::redaction::font_scrub::{FontUsage, RemovalReport};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
+use super::replace::{Replacement, ReplacementPlan, ReplacementReport};
 
 // Match the core parser's search window for PDFs with a leading prefix.
 const HEADER_SEARCH_LIMIT: usize = 8192;
@@ -184,6 +185,50 @@ impl MayaDocument {
         &self,
         selection: &std::collections::BTreeMap<usize, Vec<GlyphId>>,
     ) -> Result<(Vec<u8>, RemovalReport)> {
+        self.rewrite_glyphs(selection, ReplacementPlan::default(), false)
+    }
+
+    /// Replace selected glyphs and return a verified full rewrite.
+    /// Selections in units that cannot be regenerated are removed and reported.
+    /// Returned bytes do not modify this session.
+    pub fn replace_glyphs(
+        &self,
+        selection: &BTreeMap<usize, Vec<Replacement>>,
+    ) -> Result<(Vec<u8>, ReplacementReport)> {
+        if self.needs_pass() {
+            return Err(Error::InvalidOperation("PDF requires authentication".into()));
+        }
+        let (removals, plan, mut report) = super::replace::prepare(self, &self.document, selection)?;
+        let mut verified = 0;
+        for (page, spans) in selection {
+            let scheduled: HashSet<_> = removals.get(page).into_iter().flatten().collect();
+            for id in spans.iter().flat_map(|span| &span.affected) {
+                if !scheduled.contains(id) {
+                    return Err(Error::InvalidOperation(format!("replacement left an unscheduled selection on page {page}")));
+                }
+                verified += 1;
+            }
+        }
+        if verified == 0 {
+            return Ok((self.document.source_bytes.clone(), report));
+        }
+        // The verifier compares the entire surviving glyph sequence and the
+        // regenerated text as separate sequences. Raw GlyphIds can be reused
+        // after renumbering, and a public glyph can legitimately spell the fake.
+        let (bytes, removal) = self.rewrite_glyphs(&removals, plan, true)?;
+        report.selected_glyphs_verified = verified;
+        report.font_scrub_flags = removal.flags.into_iter().map(|flag| flag.font_id).collect();
+        report.font_scrub_flags.sort_unstable();
+        report.font_scrub_flags.dedup();
+        Ok((bytes, report))
+    }
+
+    fn rewrite_glyphs(
+        &self,
+        selection: &BTreeMap<usize, Vec<GlyphId>>,
+        mut replacements: ReplacementPlan,
+        replacing: bool,
+    ) -> Result<(Vec<u8>, RemovalReport)> {
         let pages = self.page_count()?;
         let mut fonts = FontUsage::default();
         let mut uses = super::redact::FormUses::default();
@@ -211,8 +256,20 @@ impl MayaDocument {
             removals.push((page, glyphs, removed));
         }
         let mut editor = DocumentEditor::from_bytes(self.document.source_bytes.clone())?;
+        let staged_fonts = replacements.stage_fonts(&mut editor)?;
+        let mut appended = BTreeMap::new();
+        let mut marked = BTreeMap::<usize, BTreeMap<String, String>>::new();
         for (page, glyphs, removed) in &removals {
-            super::redact::remove_from_page(&self.document, &mut editor, &mut uses, *page, &contents[*page].stream, glyphs, removed)?;
+            let mut emissions = replacements.pages.remove(page).map(|plan| {
+                plan.emit(&self.document, &contents[*page].stream, &staged_fonts)
+            }).transpose()?.unwrap_or_default();
+            if let Some(emission) = emissions.get(&[][..]) {
+                appended.insert(*page, (emission.operators, emission.text.clone()));
+            }
+            for emission in emissions.values_mut().filter(|emission| !emission.marked_text.is_empty()) {
+                marked.entry(*page).or_default().append(&mut emission.marked_text);
+            }
+            super::redact::remove_from_page(&self.document, &mut editor, &mut uses, *page, &contents[*page].stream, glyphs, removed, emissions)?;
         }
         let mut output = Self::from_bytes(editor.save_to_bytes_with_options(SaveOptions::full_rewrite())?)?;
         let mut report = RemovalReport::default();
@@ -220,24 +277,25 @@ impl MayaDocument {
             for &(page, original, rewritten) in &uses.form_copies {
                 fonts.alias_form(&self.document, &output.document, page, original, rewritten)?;
             }
-            for (page, _, removed) in &removals {
-                if !removed.is_empty() {
-                    fonts.alias_page(&self.document, &output.document, *page)?;
-                }
-            }
             let mut streams = Vec::with_capacity(pages);
             for page in 0..pages {
                 let stream = output.page_content(page)?.stream;
+                if selection.get(&page).is_some_and(|ids| !ids.is_empty()) {
+                    fonts.alias_page(&self.document, &output.document, page, &contents[page].stream, &stream)?;
+                }
                 fonts.page(&output.document, page, &stream)?;
                 streams.push(stream);
             }
             fonts.side_content(&output.document, &streams)?;
             let mut editor = DocumentEditor::from_bytes(output.document.source_bytes.clone())?;
-            let (changed, removal_report) = fonts.scrub(&output.document, &mut editor)?;
+            let (changed, removal_report) = fonts.scrub_with_options(&output.document, &mut editor, replacing)?;
             report = removal_report;
             if changed {
                 output = Self::from_bytes(editor.save_to_bytes_with_options(SaveOptions::full_rewrite())?)?;
             }
+        }
+        if replacing {
+            output = Self::from_bytes(super::replace::canonical::save(&output.document)?)?;
         }
         if output.page_count()? != pages {
             return Err(Error::InvalidOperation("glyph removal changed the page count".into()));
@@ -271,7 +329,40 @@ impl MayaDocument {
                 })
             };
             let expected_survivors: Vec<&GlyphRecord> = before.iter().filter(|g| !is_removed(g)).collect();
-            let actual = output.page_glyphs(page)?;
+            let actual = if let Some(expected) = marked.get(&page) {
+                let trace = output.page_trace(page)?;
+                let mut rebuilt = BTreeMap::<String, String>::new();
+                let mut survivors = Vec::new();
+                for glyph in trace.glyphs {
+                    let tag = glyph.marked_content.map(|index| &trace.marked_content[index].tag);
+                    if let Some(tag) = tag.filter(|tag| expected.contains_key(*tag)) {
+                        rebuilt.entry(tag.clone()).or_default().push_str(&glyph.glyph.unicode);
+                    } else {
+                        survivors.push(glyph.glyph);
+                    }
+                }
+                if rebuilt != *expected {
+                    return Err(Error::InvalidOperation(format!("replacement Form text did not round-trip on page {page}")));
+                }
+                survivors
+            } else {
+                output.page_glyphs(page)?
+            };
+            let actual = if let Some((operators, expected_text)) = appended.get(&page) {
+                let content = output.page_content(page)?;
+                let start = content.stream.operators.len().checked_sub(*operators)
+                    .ok_or_else(|| Error::InvalidOperation("replacement operators are missing".into()))?;
+                let (new, survivors): (Vec<_>, Vec<_>) = actual.into_iter().partition(|glyph| {
+                    glyph.id.path.is_empty() && glyph.id.operator >= start
+                });
+                let text: String = new.iter().map(|g| g.unicode.as_ref()).collect();
+                if text != *expected_text {
+                    return Err(Error::InvalidOperation(format!("replacement text did not round-trip on page {page}")));
+                }
+                survivors
+            } else {
+                actual
+            };
             if expected_survivors.len() != actual.len() {
                 return Err(Error::InvalidOperation(format!("glyph removal changed the glyph count on page {page}")));
             }

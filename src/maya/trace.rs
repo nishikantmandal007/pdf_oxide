@@ -44,6 +44,8 @@ pub struct TraceGlyph {
     pub display_quad_clipped: bool,
     /// User-space CTM at the show.
     pub ctm: Matrix,
+    /// Line width in effect when stroke text is painted, before the CTM.
+    pub line_width: f32,
     /// Active clip. Follow its parents for the full intersection.
     pub clip: Option<usize>,
     /// Innermost marked-content frame. Follow parents for the stack.

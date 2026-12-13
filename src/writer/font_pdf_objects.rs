@@ -31,7 +31,7 @@ use crate::fonts::GlyphRemapper;
 use crate::object::Object;
 use crate::writer::font_manager::EmbeddedFont;
 use crate::writer::object_serializer::ObjectSerializer;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// Object IDs for one embedded-font dict graph. Returned by
 /// [`build_embedded_font_objects`] so the caller can link these into the
@@ -72,7 +72,29 @@ pub struct EmbeddedFontIds {
 /// content stream will not match the subset face's glyph indices.
 pub fn build_embedded_font_objects(
     font: &mut EmbeddedFont,
+    id_alloc: impl FnMut() -> u32,
+) -> Result<(EmbeddedFontIds, Vec<(u32, Object)>, GlyphRemapper)> {
+    build(font, id_alloc, None)
+}
+
+pub(crate) fn build_strict_subset(
+    font: &mut EmbeddedFont,
+    index: u32,
+    mapping: &BTreeMap<char, u16>,
+    id_alloc: impl FnMut() -> u32,
+) -> Result<(EmbeddedFontIds, Vec<(u32, Object)>, BTreeMap<char, u16>)> {
+    let cids: BTreeMap<_, _> = mapping.keys().enumerate().map(|(i, &ch)| {
+        u16::try_from(i + 1).map(|cid| (ch, cid))
+            .map_err(|_| crate::Error::InvalidOperation("too many replacement CIDs".into()))
+    }).collect::<Result<_>>()?;
+    let (ids, objects, _) = build(font, id_alloc, Some((index, mapping, &cids)))?;
+    Ok((ids, objects, cids))
+}
+
+fn build(
+    font: &mut EmbeddedFont,
     mut id_alloc: impl FnMut() -> u32,
+    strict: Option<(u32, &BTreeMap<char, u16>, &BTreeMap<char, u16>)>,
 ) -> Result<(EmbeddedFontIds, Vec<(u32, Object)>, GlyphRemapper)> {
     let font_file_id = id_alloc();
     let descriptor_id = id_alloc();
@@ -116,8 +138,13 @@ pub fn build_embedded_font_objects(
     // cmap. Fall back to emitting the unsubset font bytes — slightly
     // larger PDFs but the source typeface program reaches the viewer.
     let (font_bytes, remapper) =
-        match crate::fonts::subset_font_bytes(font.font_data(), 0, font.used_glyphs()) {
+        match crate::fonts::subset_font_bytes(
+            font.font_data(), strict.map_or(0, |(index, _, _)| index), font.used_glyphs(),
+        ) {
             Ok(pair) => pair,
+            Err(e) if strict.is_some() => {
+                return Err(crate::Error::InvalidOperation(format!("replacement font subset: {e}")));
+            },
             Err(e) => {
                 eprintln!(
                     "  [font] subsetting failed for {} ({} bytes); embedding full font: {e}",
@@ -137,6 +164,9 @@ pub fn build_embedded_font_objects(
             },
         };
     let is_cff = font_bytes.starts_with(b"OTTO");
+    if is_cff && strict.is_some() {
+        return Err(crate::Error::InvalidOperation("replacement requires a TrueType subset".into()));
+    }
     let byte_len = font_bytes.len() as i64;
     let mut ff_dict: HashMap<String, Object> = HashMap::new();
     ff_dict.insert("Length".to_string(), ObjectSerializer::integer(byte_len));
@@ -184,7 +214,29 @@ pub fn build_embedded_font_objects(
     // content stream GIDs are also the CIDs for both font kinds.
     // CIDToGIDMap is specific to CIDFontType2 (ISO 32000-1 §9.7.4.2) and
     // must not appear for CIDFontType0 (bug #449).
-    let widths_str = font.generate_widths_array(&remapper);
+    let (widths, cid_to_gid, replacement_cmap) = if let Some((_, glyphs, cids)) = strict {
+        let mut map = vec![0, 0];
+        let mut widths = Vec::new();
+        let mut unicode = BTreeMap::new();
+        for (&ch, &cid) in cids {
+            let gid = glyphs[&ch];
+            let subset_gid = remapper.get(gid).ok_or_else(|| {
+                crate::Error::InvalidOperation("replacement glyph was not subsetted".into())
+            })?;
+            map.extend(subset_gid.to_be_bytes());
+            widths.push(Object::Integer(i64::from(font.glyph_width(gid))));
+            unicode.insert(u32::from(cid), ch.to_string());
+        }
+        let codes = unicode.keys().map(|&cid| (cid, 2)).collect();
+        let cmap = crate::redaction::font_scrub::to_unicode_cmap(&codes, &unicode, 0);
+        let map_id = id_alloc();
+        out.push((map_id, Object::Stream { dict: HashMap::new(), data: map.into() }));
+        (Object::Array(vec![Object::Integer(1), Object::Array(widths)]),
+            ObjectSerializer::reference(map_id, 0), Some(cmap))
+    } else {
+        (parse_widths_string_to_array(&font.generate_widths_array(&remapper)),
+            ObjectSerializer::name("Identity"), None)
+    };
     let cid_system_info = ObjectSerializer::dict(vec![
         ("Registry", ObjectSerializer::string("Adobe")),
         ("Ordering", ObjectSerializer::string("Identity")),
@@ -202,11 +254,11 @@ pub fn build_embedded_font_objects(
         ("CIDSystemInfo", cid_system_info),
         ("FontDescriptor", ObjectSerializer::reference(descriptor_id, 0)),
         // /W carries glyph widths indexed by CID/GID.
-        ("W", parse_widths_string_to_array(&widths_str)),
+        ("W", widths),
     ];
     if !is_cff {
         // CIDToGIDMap /Identity: source GIDs are the CIDs (TrueType only).
-        cidfont_entries.insert(5, ("CIDToGIDMap", ObjectSerializer::name("Identity")));
+        cidfont_entries.insert(5, ("CIDToGIDMap", cid_to_gid));
     }
     let cidfont = ObjectSerializer::dict(cidfont_entries);
     out.push((cidfont_id, cidfont));
@@ -216,7 +268,7 @@ pub fn build_embedded_font_objects(
     // round-trip path: PDF readers parse this CMap to recover source text
     // from glyph IDs, which is what every conformance check (and our own
     // extract_text) walks.
-    let cmap_bytes = font.generate_tounicode_cmap(&remapper).into_bytes();
+    let cmap_bytes = replacement_cmap.unwrap_or_else(|| font.generate_tounicode_cmap(&remapper).into_bytes());
     let mut cmap_dict: HashMap<String, Object> = HashMap::new();
     cmap_dict.insert("Length".to_string(), ObjectSerializer::integer(cmap_bytes.len() as i64));
     out.push((

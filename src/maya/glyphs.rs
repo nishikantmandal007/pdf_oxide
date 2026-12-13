@@ -1001,6 +1001,7 @@ impl Walker<'_> {
                     glyph,
                     ctm: state.ctm,
                     raw_user_quad,
+                    line_width: state.line_width,
                     display_quad_clipped: raw_quad != quad,
                     clip: state.trace_clip,
                     marked_content: self.marked,

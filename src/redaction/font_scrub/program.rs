@@ -592,6 +592,16 @@ fn put_number(value: f32, out: &mut Vec<u8>) -> Option<()> {
     Some(())
 }
 
+pub(crate) fn matching_outlines(
+    source: &Face<'_>, source_glyph: GlyphId, target: &Face<'_>, target_glyph: GlyphId,
+) -> bool {
+    source.glyph_hor_advance(source_glyph) == target.glyph_hor_advance(target_glyph)
+        && same_outline(
+            |pen| source.outline_glyph(source_glyph, pen),
+            |pen| target.outline_glyph(target_glyph, pen),
+        )
+}
+
 fn same_outline(
     before: impl FnOnce(&mut Outline) -> Option<ttf_parser::Rect>,
     after: impl FnOnce(&mut Outline) -> Option<ttf_parser::Rect>,

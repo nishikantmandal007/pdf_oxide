@@ -93,7 +93,19 @@ impl From<Direction> for harfrust::Direction {
 ///
 /// Returns `None` if the face bytes can't be parsed.
 pub fn shape(text: &str, face_bytes: &[u8], direction: Direction) -> Option<ShapedRun> {
-    let font = FontRef::from_index(face_bytes, 0).ok()?;
+    shape_index(text, face_bytes, 0, direction, &[])
+}
+
+pub(crate) fn shape_latin(text: &str, face_bytes: &[u8], index: u32) -> Option<ShapedRun> {
+    // Preserve one codepoint per glyph in the writer's ToUnicode map.
+    let features = [b"liga", b"clig", b"dlig", b"hlig", b"calt"].map(|tag| {
+        harfrust::Feature::new(harfrust::Tag::new(tag), 0, ..)
+    });
+    shape_index(text, face_bytes, index, Direction::Ltr, &features)
+}
+
+fn shape_index(text: &str, face_bytes: &[u8], index: u32, direction: Direction, features: &[harfrust::Feature]) -> Option<ShapedRun> {
+    let font = FontRef::from_index(face_bytes, index).ok()?;
     let shaper_data = ShaperData::new(&font);
     let shaper = shaper_data.shaper(&font).instance(None).build();
 
@@ -105,7 +117,7 @@ pub fn shape(text: &str, face_bytes: &[u8], direction: Direction) -> Option<Shap
     // preserved. Complex scripts (Arabic, Indic) need the script set for
     // the shaper to select the right GSUB/GPOS rules.
     buffer.guess_segment_properties();
-    let glyphs_buffer = shaper.shape(buffer, ShapeOptions::new());
+    let glyphs_buffer = shaper.shape(buffer, ShapeOptions::new().features(features));
 
     let infos = glyphs_buffer.glyph_infos();
     let positions = glyphs_buffer.glyph_positions();

@@ -54,9 +54,9 @@ mod embedded_files;
 #[cfg(feature = "system-fonts")]
 mod font_discovery;
 mod font_manager;
-mod font_pdf_objects;
+pub(crate) mod font_pdf_objects;
 #[cfg(feature = "system-fonts")]
-mod font_shaping;
+pub(crate) mod font_shaping;
 pub mod form_fields;
 mod freetext;
 mod graphics_state;

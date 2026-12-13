@@ -65,11 +65,15 @@ impl<'a> TrueTypeFont<'a> {
     /// # Returns
     /// A parsed TrueType font ready for PDF embedding.
     pub fn parse(data: &'a [u8]) -> TrueTypeResult<Self> {
+        Self::parse_index(data, 0)
+    }
+
+    pub(crate) fn parse_index(data: &'a [u8], index: u32) -> TrueTypeResult<Self> {
         if data.is_empty() {
             return Err(TrueTypeError::EmptyFont);
         }
 
-        let face = Face::parse(data, 0).map_err(|e| TrueTypeError::ParseError(e.to_string()))?;
+        let face = Face::parse(data, index).map_err(|e| TrueTypeError::ParseError(e.to_string()))?;
 
         let mut font = Self {
             face,

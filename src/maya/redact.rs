@@ -12,7 +12,7 @@
 //! and annotation `/AP` streams — all walk and rewrite through the same
 //! copy-on-write path.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::glyphs::{GlyphId, GlyphRecord};
 use super::stream::{named_resource, resolve, ContentStream, FormInvocation, SurfaceKind};
@@ -210,16 +210,47 @@ pub(super) fn remove_from_page(
     content: &ContentStream,
     glyphs: &[GlyphRecord],
     removed: &HashSet<GlyphId>,
+    mut emissions: BTreeMap<Vec<usize>, super::replace::StreamEmission>,
 ) -> Result<()> {
-    let mut removal = Removal::new(document, editor, uses, page, glyphs, removed);
-    let Some(result) = removal.stream(content, &[])? else {
+    let appended = emissions.remove(&[][..]);
+    let mut removal = Removal::new(document, editor, uses, page, glyphs, removed, emissions);
+    let Some(mut result) = removal.stream(content, &[])? else {
         return Ok(());
     };
+    if !removal.emissions.is_empty() {
+        return Err(Error::InvalidOperation("replacement Form was not rewritten".into()));
+    }
     let annot_updates = std::mem::take(&mut removal.annot_updates);
     let page_ref = document.get_page_ref(page)?;
     let mut page_dict: Option<Dictionary> = None;
 
-    if result.content_changed {
+    if let Some(appended) = appended {
+        let resources = result.resources.get_or_insert_with(|| content.resources.clone());
+        if !appended.fonts.is_empty() {
+            let mut fonts = removal.category_dict(resources, "Font")?;
+            for (name, reference) in appended.fonts {
+                fonts.insert(name, Object::Reference(reference));
+            }
+            resources.insert("Font".into(), Object::Dictionary(fonts));
+        }
+        let mut bytes = Vec::new();
+        serialize_operator(&mut bytes, &Operator::SaveState);
+        bytes.append(&mut result.bytes);
+        bytes.push(b'\n');
+        let mut depth = 1;
+        for spanned in &content.operators {
+            match spanned.operator {
+                Operator::SaveState => depth += 1,
+                Operator::RestoreState => depth -= 1,
+                _ => {},
+            }
+        }
+        for _ in 0..depth {
+            serialize_operator(&mut bytes, &Operator::RestoreState);
+        }
+        bytes.extend(appended.bytes);
+        removal.editor.stage_redacted_page_content(page, bytes);
+    } else if result.content_changed {
         removal.editor.stage_redacted_page_content(page, result.bytes);
     }
     if let Some(resources) = result.resources {
@@ -410,6 +441,7 @@ struct Removal<'a> {
     hit: HashSet<(Vec<usize>, usize)>,
     names: usize,
     annot_updates: Vec<AnnotUpdate>,
+    emissions: BTreeMap<Vec<usize>, super::replace::StreamEmission>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -482,6 +514,7 @@ impl<'a> Removal<'a> {
         page: usize,
         glyphs: &'a [GlyphRecord],
         removed: &'a HashSet<GlyphId>,
+        emissions: BTreeMap<Vec<usize>, super::replace::StreamEmission>,
     ) -> Self {
         let mut shows: HashMap<_, Vec<_>> = HashMap::new();
         let mut hit = HashSet::new();
@@ -503,6 +536,7 @@ impl<'a> Removal<'a> {
             hit,
             names: 0,
             annot_updates: Vec::new(),
+            emissions,
         }
     }
 
@@ -513,6 +547,10 @@ impl<'a> Removal<'a> {
         }
         let mut renames = StreamRenames::new();
         let mut added: HashMap<&'static str, Vec<(String, ObjectRef)>> = HashMap::new();
+        let emission = self.emissions.remove(path).unwrap_or_default();
+        if !emission.fonts.is_empty() {
+            added.insert("Font", emission.fonts.into_iter().collect());
+        }
         let mut fallback_font_names: HashMap<Option<ObjectRef>, String> = HashMap::new();
 
         for inv in &stream.forms {
@@ -676,7 +714,7 @@ impl<'a> Removal<'a> {
         let direct_hit = (0..stream.operators.len()).any(|i| self.hit.contains(&(path.to_vec(), i)));
         let content_changed = direct_hit || renames.has_op_renames() || !stripped.is_empty();
         let (bytes, entry_live, has_survivors) = if content_changed {
-            self.rewrite(stream, path, &renames, &stripped)
+            self.rewrite(stream, path, &renames, &stripped, &emission.insertions)
         } else {
             let live = self.untouched_entry_live(stream, path);
             let surv = self.stream_has_survivors(stream, path);
@@ -838,6 +876,7 @@ impl<'a> Removal<'a> {
         path: &[usize],
         renames: &StreamRenames,
         stripped: &HashMap<usize, Object>,
+        insertions: &BTreeMap<usize, Vec<u8>>,
     ) -> (Vec<u8>, StateLive, bool) {
         let n = stream.operators.len();
         let mut actions = vec![OpAction::Verbatim; n];
@@ -911,7 +950,7 @@ impl<'a> Removal<'a> {
         );
 
         // Step 3: Drop empty BDC/BMC..EMC wrappers and empty q..Q shells.
-        self.prune_empty_shells(stream, renames, &mut actions, &mut prepend_state, &mut touched_op);
+        self.prune_empty_shells(stream, renames, &mut actions, &mut prepend_state, &mut touched_op, insertions);
 
         // Step 4: Serialize final stream bytes.
         let mut out = Vec::with_capacity(stream.bytes.len());
@@ -950,6 +989,10 @@ impl<'a> Removal<'a> {
                         serialize_operator(&mut out, op);
                     }
                 },
+            }
+            if let Some(bytes) = insertions.get(&index) {
+                out.extend(bytes);
+                has_survivors = true;
             }
         }
         for &child_surv in renames.child_has_survivors.values() {
@@ -1672,12 +1715,16 @@ impl<'a> Removal<'a> {
         actions: &mut [OpAction],
         prepend: &mut [Vec<Operator>],
         touched_op: &mut [bool],
+        insertions: &BTreeMap<usize, Vec<u8>>,
     ) {
         let ops = &stream.operators;
         let has_output = |i: usize, actions: &[OpAction], prepend: &[Vec<Operator>]| -> bool {
-            !matches!(actions[i], OpAction::Drop) || !prepend[i].is_empty()
+            !matches!(actions[i], OpAction::Drop) || !prepend[i].is_empty() || insertions.contains_key(&i)
         };
         let is_marking = |i: usize, actions: &[OpAction]| -> bool {
+            if insertions.contains_key(&i) {
+                return true;
+            }
             if matches!(actions[i], OpAction::Drop) {
                 return false;
             }

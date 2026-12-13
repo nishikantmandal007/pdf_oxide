@@ -90,8 +90,16 @@ impl FontUsage {
 
     pub(crate) fn alias_page(
         &mut self, original: &PdfDocument, output: &PdfDocument, page: usize,
+        before: &ContentStream, after: &ContentStream,
     ) -> Result<()> {
-        self.alias(page_scope(original, page)?, page_scope(output, page)?);
+        let source = page_scope(original, page)?;
+        let destination = page_scope(output, page)?;
+        if before.resources.contains_key("Font") && after.resources.contains_key("Font") {
+            let original_font = category_location(original, before, &source, "Font")?;
+            let output_font = category_location(output, after, &destination, "Font")?;
+            self.alias(original_font, output_font);
+        }
+        self.alias(source, destination);
         Ok(())
     }
 
@@ -117,7 +125,7 @@ impl FontUsage {
     }
 
     pub(super) fn direct_key(&self, location: Location) -> FontKey {
-        for end in 0..=location.path.len() {
+        for end in (0..=location.path.len()).rev() {
             let prefix = Location { owner: location.owner, path: location.path[..end].to_vec() };
             if let Some(source) = self.aliases.get(&prefix) {
                 let mut source = source.clone();

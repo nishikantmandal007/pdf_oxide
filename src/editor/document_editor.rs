@@ -7332,6 +7332,21 @@ impl DocumentEditor {
         self.is_modified = true;
     }
 
+    pub(crate) fn stage_replacement_font(
+        &mut self,
+        font: &mut crate::writer::EmbeddedFont,
+        index: u32,
+        mapping: &std::collections::BTreeMap<char, u16>,
+    ) -> Result<(ObjectRef, std::collections::BTreeMap<char, u16>)> {
+        let (ids, objects, cids) = crate::writer::font_pdf_objects::build_strict_subset(
+            font, index, mapping, || self.allocate_object_id(),
+        )?;
+        for (id, object) in objects {
+            self.stage_object(id, object);
+        }
+        Ok((ObjectRef::new(ids.type0, 0), cids))
+    }
+
     /// Stage a new object under a fresh id and return its reference.
     pub(crate) fn stage_new_object(&mut self, object: Object) -> ObjectRef {
         let id = self.allocate_object_id();

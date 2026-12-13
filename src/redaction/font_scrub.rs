@@ -16,6 +16,7 @@ use crate::{Error, PdfDocument, Result};
 mod program;
 mod usage;
 
+pub(crate) use program::matching_outlines;
 pub(crate) use usage::FontUsage;
 use usage::{FontKey, Location, Step, UsedCodes};
 
@@ -116,13 +117,14 @@ pub fn scrub_font(input: &FontScrubInput) -> FontScrubResult {
 }
 
 impl FontUsage {
-    pub(crate) fn scrub(
+    pub(crate) fn scrub_with_options(
         &self,
         document: &PdfDocument,
         editor: &mut DocumentEditor,
+        replace_unused: bool,
     ) -> Result<(bool, RemovalReport)> {
         let mut report = RemovalReport::default();
-        let mut scrubber = Scrubber { document, editor, usage: self, report: &mut report };
+        let mut scrubber = Scrubber { document, editor, usage: self, report: &mut report, replace_unused };
         let mut changed = false;
         for id in document.all_object_ids() {
             let reference = ObjectRef::new(id, 0);
@@ -141,6 +143,7 @@ struct Scrubber<'a> {
     editor: &'a mut DocumentEditor,
     usage: &'a FontUsage,
     report: &'a mut RemovalReport,
+    replace_unused: bool,
 }
 
 impl Scrubber<'_> {
@@ -186,6 +189,15 @@ impl Scrubber<'_> {
     }
 
     fn scrub_dictionary(&mut self, dict: &mut Dictionary, used: &UsedCodes, owner: u32) -> Result<bool> {
+        if self.replace_unused && used.codes.is_empty() {
+            // An unused font resource needs no original encoding or program.
+            *dict = Dictionary::from([
+                ("Type".into(), Object::Name("Font".into())),
+                ("Subtype".into(), Object::Name("Type1".into())),
+                ("BaseFont".into(), Object::Name("Helvetica".into())),
+            ]);
+            return Ok(true);
+        }
         let original = dict.clone();
         let font = Object::Dictionary(original.clone());
         let codes: BTreeSet<_> = used.codes.iter().map(|(code, _)| *code).collect();
@@ -620,7 +632,7 @@ fn raw_stream(mut dict: Dictionary, data: Vec<u8>) -> Object {
     Object::Stream { dict, data: data.into() }
 }
 
-fn to_unicode_cmap(codes: &BTreeSet<(u32, usize)>, mappings: &BTreeMap<u32, String>, wmode: u8) -> Vec<u8> {
+pub(crate) fn to_unicode_cmap(codes: &BTreeSet<(u32, usize)>, mappings: &BTreeMap<u32, String>, wmode: u8) -> Vec<u8> {
     let lengths: BTreeSet<_> = codes.iter().map(|&(_, len)| len).collect();
     let mut cmap = format!("/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n/WMode {wmode} def\n{} begincodespacerange\n", lengths.len());
     for len in lengths {

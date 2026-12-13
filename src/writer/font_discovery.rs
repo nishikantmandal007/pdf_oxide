@@ -232,6 +232,46 @@ impl SystemFontDb {
             postscript_family,
         })
     }
+    /// Resolve a PostScript name or a concrete family, retaining its collection index.
+    pub(crate) fn replacement_face(
+        &self,
+        postscript: Option<&str>,
+        family: &str,
+        weight: u16,
+        italic: bool,
+    ) -> Option<(Vec<u8>, u32, String)> {
+        self.ensure_loaded();
+        let guard = self.inner.lock().ok()?;
+        let db = guard.as_ref()?;
+        let id = if let Some(name) = postscript {
+            db.faces().filter(|face| face.post_script_name == name)
+                .filter_map(|face| face_metadata(db, face.id, family).ok()
+                    .map(|(path, _)| (path, face.index, face.id)))
+                .min_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)))?.2
+        } else {
+            let id = [italic.then_some(fontdb::Style::Italic).unwrap_or(fontdb::Style::Normal),
+                if italic { fontdb::Style::Oblique } else { fontdb::Style::Normal }]
+                .into_iter().find_map(|style| {
+                    let id = db.query(&fontdb::Query {
+                        families: &[Family::Name(family)],
+                        weight: fontdb::Weight(weight),
+                        stretch: fontdb::Stretch::Normal,
+                        style,
+                    })?;
+                    let face = db.face(id)?;
+                    (face.style == style && face.weight.0 == weight
+                        && face.stretch == fontdb::Stretch::Normal).then_some(id)
+                })?;
+            id
+        };
+        let face = db.face(id)?;
+        let (path, _) = face_metadata(db, id, family).ok()?;
+        let index = face.index;
+        let name = face.post_script_name.clone();
+        drop(guard);
+        Some((std::fs::read(path).ok()?, index, name))
+    }
+
 }
 
 /// Extract the chosen face's on-disk path and PostScript family name

@@ -390,6 +390,11 @@ fn layout_scale(trace: &PageTrace) -> f32 {
 }
 
 pub(super) fn recover(trace: &PageTrace, affected: &[GlyphId]) -> Result<Vec<LayoutSlot>> {
+    Ok(recover_units(trace, affected)?.into_iter().map(|(slot, _)| slot).collect())
+}
+
+/// Recover slots with their actual source line counts.
+pub(super) fn recover_units(trace: &PageTrace, affected: &[GlyphId]) -> Result<Vec<(LayoutSlot, usize)>> {
     if affected.is_empty() {
         return Ok(Vec::new());
     }
@@ -431,11 +436,11 @@ pub(super) fn recover(trace: &PageTrace, affected: &[GlyphId]) -> Result<Vec<Lay
         let hits: Vec<_> = hits.iter().zip(&inside).map(|(hit, inside)| *hit && *inside).collect();
         slots.extend(layout(map, &hits, &inside)?);
     }
-    slots.sort_by_key(|(first, _)| *first);
-    Ok(slots.into_iter().map(|(_, slot)| slot).collect())
+    slots.sort_by_key(|(first, _, _)| *first);
+    Ok(slots.into_iter().map(|(_, slot, lines)| (slot, lines)).collect())
 }
 
-fn layout(mut map: RegionMap<'_>, hits: &[bool], inside: &[bool]) -> Result<Vec<(usize, LayoutSlot)>> {
+fn layout(mut map: RegionMap<'_>, hits: &[bool], inside: &[bool]) -> Result<Vec<(usize, LayoutSlot, usize)>> {
     let trace = map.trace;
     let page = map.page;
     let mut locations = Vec::with_capacity(trace.glyphs.len());
@@ -561,7 +566,7 @@ fn layout(mut map: RegionMap<'_>, hits: &[bool], inside: &[bool]) -> Result<Vec<
     let public = Evidence::new(&map, &units, &rails, hits, &anchored);
     Ok(units.iter().filter(|unit| unit.affected()).map(|unit| {
         let first = unit.lines.iter().flat_map(|line| &line.glyphs).copied().min().unwrap_or(0);
-        (first, slot(&map, unit, &public, &rails, hits, &anchored))
+        (first, slot(&map, unit, &public, &rails, hits, &anchored), unit.lines.len())
     }).collect())
 }
 

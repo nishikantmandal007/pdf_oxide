@@ -884,8 +884,12 @@ impl EmbeddedFont {
     /// * `name` - Font name to use (if None, uses PostScript name from font)
     /// * `data` - Raw TTF/OTF file data
     pub fn from_data(name: Option<String>, data: Vec<u8>) -> Result<Self, String> {
-        let font =
-            TrueTypeFont::parse(&data).map_err(|e| format!("Failed to parse font: {}", e))?;
+        Self::from_index(name, data, 0)
+    }
+
+    pub(crate) fn from_index(name: Option<String>, data: Vec<u8>, index: u32) -> Result<Self, String> {
+        let font = TrueTypeFont::parse_index(&data, index)
+            .map_err(|e| format!("Failed to parse font: {}", e))?;
 
         let font_name = name.unwrap_or_else(|| {
             font.postscript_name()
