@@ -136,7 +136,7 @@ pub struct GlyphRecord {
     pub(crate) page_unit: f32,
     /// Vertical em size in Maya page space after every transform.
     pub effective_size: f32,
-    /// Whether any portion of the glyph survives active Form/surface `/BBox` clips (§8.10.1).
+    /// Whether the glyph intersects the visible page and survives active surface clips.
     pub visible: bool,
 }
 
@@ -212,9 +212,17 @@ fn walk_page(
     if cache.0 != generation {
         *cache = (generation, HashMap::new());
     }
+    let (left, top, right, bottom) = geometry.rect;
+    let page_clip = clip_from_quad([
+        Point { x: left, y: top },
+        Point { x: right, y: top },
+        Point { x: right, y: bottom },
+        Point { x: left, y: bottom },
+    ]);
     let mut walker = Walker {
         document,
         geometry,
+        page_clip,
         fonts: &mut cache.1,
         unicode: HashMap::new(),
         path: Arc::from([]),
@@ -361,6 +369,7 @@ impl TraceBuilder {
 struct Walker<'a> {
     document: &'a PdfDocument,
     geometry: &'a PageGeometry,
+    page_clip: ClipRect,
     fonts: &'a mut HashMap<ObjectRef, Arc<Font>>,
     /// Keyed by font address, code and code length; each entry holds its font
     /// so the address cannot be reused.
@@ -941,7 +950,8 @@ impl Walker<'_> {
             let outline = glyph_space.multiply(&rendering);
             let raw_user_quad = corners.map(|(x, y)| outline.transform_point(x, y));
             let raw_quad = self.geometry.quad_to_page(raw_user_quad);
-            let (visible, quad) = clip_quad(raw_quad, &state.clips);
+            let (inside_surface, quad) = clip_quad(raw_quad, &state.clips);
+            let visible = inside_surface && clip_quad(raw_quad, &[self.page_clip]).0;
             let unicode = self.unicode.entry((Arc::as_ptr(&font) as usize, code, len))
                 .or_insert_with(|| (font.clone(), Arc::from(unicode(&font, cmap.as_deref(), code, cid, &bytes[offset..offset + len]))))
                 .1

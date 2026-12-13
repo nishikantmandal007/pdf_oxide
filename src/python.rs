@@ -3,6 +3,7 @@
 //! This module provides Python bindings for the PDF library, exposing the core functionality
 //! through a Python-friendly API with proper error handling and type hints.
 
+mod maya_layout;
 mod maya_trace;
 
 use std::collections::HashSet;
@@ -153,6 +154,21 @@ impl PyMayaDocument {
         let trace = py.detach(|| self.inner.page_trace(page))
             .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
         maya_trace::page(py, trace)
+    }
+
+    /// Recover layout evidence for the affected glyphs on a zero-based page.
+    /// Each slot's unit contains the same string IDs as Glyph.id.
+    fn layout_slots<'py>(
+        &self,
+        py: Python<'py>,
+        page: usize,
+        affected: Vec<PyRef<'py, PyGlyph>>,
+    ) -> PyResult<Vec<Bound<'py, pyo3::types::PyDict>>> {
+        let ids = self.removal_ids([(page, affected)].into())?;
+        let affected = ids.get(&page).map_or(&[][..], Vec::as_slice);
+        let slots = py.detach(|| self.inner.layout_slots(page, affected))
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        slots.into_iter().map(|slot| maya_layout::slot(py, slot)).collect()
     }
 
     /// Remove exactly the given glyphs (page index -> glyphs) and return the

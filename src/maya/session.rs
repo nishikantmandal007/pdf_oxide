@@ -136,6 +136,12 @@ impl MayaDocument {
         super::glyphs::page_trace(&self.document, self.generation, &self.fonts, &content, &geometry, page)
     }
 
+    /// Recover replacement units and public layout evidence for a zero-based page.
+    /// Returns an error for invalid pages, traces or unknown glyph IDs.
+    pub fn layout_slots(&self, page: usize, affected: &[GlyphId]) -> Result<Vec<super::layout::LayoutSlot>> {
+        super::layout::recover(&self.page_trace(page)?, affected)
+    }
+
     /// Return coverage for the decoded page content and invoked Forms.
     pub fn page_content_report(&self, page: usize) -> Result<PageContentReport> {
         Ok(self.page_content(page)?.report)

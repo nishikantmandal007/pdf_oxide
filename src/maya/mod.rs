@@ -10,6 +10,7 @@
 pub mod geometry;
 pub mod cmap;
 pub mod glyphs;
+pub mod layout;
 mod redact;
 pub(crate) mod standard_fonts;
 pub mod session;
