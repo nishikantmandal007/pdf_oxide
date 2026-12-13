@@ -20,10 +20,14 @@ fn stream(entries: &str, contents: &[u8]) -> Vec<u8> {
 }
 
 fn page(contents: &str, resources: &str, extra: Vec<Vec<u8>>) -> MayaDocument {
+    page_with_entries(contents, resources, "", extra)
+}
+
+fn page_with_entries(contents: &str, resources: &str, entries: &str, extra: Vec<Vec<u8>>) -> MayaDocument {
     let mut objects = vec![
         b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
         b"<< /Type /Pages /Count 1 /Kids [3 0 R] /MediaBox [0 0 200 200] >>".to_vec(),
-        format!("<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Resources << {resources} >> >>").into_bytes(),
+        format!("<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Resources << {resources} >> {entries} >>").into_bytes(),
         stream("", contents.as_bytes()),
     ];
     objects.extend(extra);
@@ -331,7 +335,7 @@ fn test_multiline_replacement_is_independent_of_source_wrapping() {
 }
 
 #[test]
-fn test_unsupported_unit_removes_selected_glyphs_and_retains_public_text() {
+fn test_uncovered_fake_requires_opt_in_before_removal() {
     let fonts = "/Font << /F << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>";
     let doc = page(
         "BT /F 10 Tf 1 0 0 1 20 150 Tm (Contact: PRIVATE) Tj ET",
@@ -340,11 +344,13 @@ fn test_unsupported_unit_removes_selected_glyphs_and_retains_public_text() {
     );
     let affected = doc.page_glyphs(0).unwrap().into_iter().skip("Contact: ".len())
         .map(|g| g.id).collect();
-    let (bytes, report) = replace_value(&doc, affected, "🙂");
+    let requests = BTreeMap::from([(0, vec![Replacement { affected, fake: "\u{10fffd}".into() }])]);
+    assert!(doc.replace_glyphs(&requests).is_err());
+    let (bytes, report) = doc.replace_glyphs_with_options(&requests, true).unwrap();
     assert_eq!(report.slots_replaced, 0);
     assert_eq!(report.slots_removed, 1);
     assert_eq!(report.selected_glyphs_verified, "PRIVATE".len());
-    assert!(report.entries.iter().any(|e| e.kind == ReplacementKind::NotYetSupported));
+    assert!(report.entries.iter().any(|e| e.kind == ReplacementKind::MissingGlyph));
     let result = MayaDocument::from_bytes(bytes).unwrap().page_glyphs(0).unwrap();
     assert_eq!(result.iter().map(|g| g.unicode.as_ref()).collect::<String>(), "Contact: ");
 }
@@ -407,7 +413,7 @@ fn test_single_line_fit_wraps_in_public_cell_and_clips_excess_lines() {
             assert_eq!(has(ReplacementKind::FakeOverflow), words == 3);
             let glyphs = MayaDocument::from_bytes(bytes.clone()).unwrap().page_glyphs(0).unwrap();
             let painted: Vec<_> = glyphs.iter().filter(|g| g.unicode.as_ref() == "W").collect();
-            assert_eq!(painted.len(), 28);
+            assert_eq!(painted.len(), 14 * words);
             assert!((painted[14].origin.y - painted[0].origin.y - 12.0).abs() < 0.01);
             assert!(painted.iter().all(|g| g.font_size == 10.0 && g.horizontal_scaling == 1.0));
             if let Some(expected) = &expected {
@@ -443,10 +449,10 @@ fn test_multiline_justification_stretches_only_nonfinal_lines() {
 }
 
 #[test]
-fn test_reflow_preserves_independently_positioned_public_heading() {
+fn test_reflow_moves_public_heading_within_the_same_painted_container() {
     let fonts = "/Font << /F << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>";
     let doc = page(
-        "0.8 g 20 20 160 160 re f 0 g BT /F 10 Tf 12 TL          1 0 0 1 23 160 Tm (Contact PRIVATE at) Tj T* (the public library.) Tj          0.2 g 1 0 0 1 23 132 Tm (Public section heading) Tj ET",
+        "0.8 g 20 20 160 160 re f 0 g BT /F 10 Tf 12 TL          1 0 0 1 23 160 Tm (Contact PRIVATE at) Tj T* (the library.) Tj          0.2 g 1 0 0 1 23 132 Tm (Public section heading) Tj ET",
         fonts,
         vec![],
     );
@@ -460,7 +466,8 @@ fn test_reflow_preserves_independently_positioned_public_heading() {
     let result = MayaDocument::from_bytes(bytes).unwrap().page_glyphs(0).unwrap();
     let rebuilt = result.iter().find(|g| g.unicode.as_ref() == "P" && g.fill == title.fill)
         .unwrap();
-    assert_eq!(rebuilt.origin, title.origin);
+    assert_eq!(rebuilt.origin.x, title.origin.x);
+    assert!((rebuilt.origin.y - (title.origin.y - 12.0)).abs() < 0.01);
     assert!(result.iter().any(|g| g.unicode.as_ref() == "A"));
     assert!(!result.iter().any(|g| g.unicode.as_ref() == "V"));
 }
@@ -490,10 +497,10 @@ fn test_source_clip_does_not_choose_replacement_strategy() {
 }
 
 #[test]
-fn test_mixed_request_reflows_supported_unit_and_removes_unsupported_selection() {
+fn test_mixed_request_reflows_supported_and_uses_simple_placement_for_invisible_text() {
     let fonts = "/Font << /F << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>";
     let doc = page(
-        "BT /F 10 Tf 12 TL 1 0 0 1 20 160 Tm (First: XXXX) Tj T* (with a public note) Tj ET          BT /F 10 Tf 1 0 0 1 20 100 Tm (Second: YYYY.) Tj ET",
+        "BT /F 10 Tf 12 TL 1 0 0 1 20 160 Tm (First: XXXX) Tj T* (with a public note) Tj ET          BT /F 10 Tf 1 0 0 1 20 100 Tm (Second: ) Tj 3 Tr (YYYY) Tj 0 Tr (.) Tj ET",
         fonts,
         vec![],
     );
@@ -502,17 +509,18 @@ fn test_mixed_request_reflows_supported_unit_and_removes_unsupported_selection()
         .map(|g| g.id.clone()).collect();
     let requests = BTreeMap::from([(0, vec![
         Replacement { affected: ids("X"), fake: "Ada from Willow Park".into() },
-        Replacement { affected: ids("Y"), fake: "🙂".into() },
+        Replacement { affected: ids("Y"), fake: "Eleni".into() },
     ])]);
     let (bytes, report) = doc.replace_glyphs(&requests).unwrap();
     assert_eq!(report.multi_line_units, 1, "{report:?}");
-    assert_eq!(report.slots_removed, 1, "{report:?}");
+    assert_eq!(report.slots_removed, 0, "{report:?}");
     assert_eq!(report.selected_glyphs_verified, 8);
     assert!(report.entries.iter().any(|e| e.kind == ReplacementKind::RemovalGeometryResidual));
     let output = MayaDocument::from_bytes(bytes).unwrap().page_glyphs(0).unwrap();
     let text: String = output.iter().map(|g| g.unicode.as_ref()).collect();
     assert!(text.contains("First: Ada from Willow Park"));
     assert!(text.contains("Second: ."));
+    assert!(text.contains("Eleni"));
     assert!(!text.contains(['X', 'Y']));
 }
 
@@ -548,3 +556,223 @@ fn test_public_stretch_evidence_recovers_encoded_word_spaces() {
     assert!(clean.ends_with("today."));
     assert!(!clean.contains(' '));
 }
+
+const FALLBACK_TEST_FONT: &str =
+    "/Font << /F << /Type /Font /Subtype /Type1 /BaseFont /UnknownFixtureFace /FirstChar 65 /LastChar 90 /Widths [600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600 600] >> >>";
+
+#[test]
+fn test_replacement_on_rotated_page_uses_pdf_user_space() {
+    let doc = page_with_entries("BT /F 12 Tf 1 0 0 1 30 150 Tm (PRIVATE) Tj ET",
+        FALLBACK_TEST_FONT, "/Rotate 90", vec![]);
+    let glyphs = doc.page_glyphs(0).unwrap();
+    let origin = glyphs[0].origin;
+    let (bytes, report) = replace_value(&doc, glyphs.into_iter().map(|g| g.id).collect(), "Ada");
+    assert_eq!(report.slots_removed, 0);
+    let output = MayaDocument::from_bytes(bytes).unwrap();
+    assert_eq!(output.page_rotation(0).unwrap(), 90);
+    let glyphs = output.page_glyphs(0).unwrap();
+    assert_eq!(glyphs.iter().map(|g| g.unicode.as_ref()).collect::<String>(), "Ada");
+    assert_eq!(glyphs[0].origin, origin);
+}
+
+#[test]
+fn test_quarter_turn_replacement_keeps_the_glyph_direction_in_a_form() {
+    let doc = page("q 1.5 0 0 1.5 20 10 cm /Form Do Q",
+        "/XObject << /Form 5 0 R >>", vec![stream(
+            &format!("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << {FALLBACK_TEST_FONT} >>"),
+            b"BT /F 12 Tf 0 1 -1 0 60 20 Tm (PRIVATE) Tj ET")]);
+    let glyphs = doc.page_glyphs(0).unwrap();
+    let origin = glyphs[0].origin;
+    let (bytes, report) = replace_value(&doc, glyphs.into_iter().map(|g| g.id).collect(), "Ada");
+    assert_eq!(report.slots_removed, 0);
+    let glyphs = MayaDocument::from_bytes(bytes).unwrap().page_glyphs(0).unwrap();
+    assert_eq!(glyphs.iter().map(|g| g.unicode.as_ref()).collect::<String>(), "Ada");
+    assert_eq!(glyphs[0].origin, origin);
+    assert_eq!(glyphs[0].advance.x, 0.0);
+    assert!(glyphs[0].advance.y > 0.0);
+}
+
+#[test]
+fn test_bundled_font_replaces_greek_and_vietnamese() {
+    for fake in ["Đặng Thị", "Ελένη"] {
+        let doc = page("BT /F 12 Tf 1 0 0 1 30 150 Tm (PRIVATE) Tj ET",
+            FALLBACK_TEST_FONT, vec![]);
+        let ids = doc.page_glyphs(0).unwrap().into_iter().map(|g| g.id).collect();
+        let (bytes, report) = replace_value(&doc, ids, fake);
+        assert_eq!(report.slots_removed, 0);
+        assert!(report.entries.iter().any(|e| e.kind == ReplacementKind::FontSubstituted));
+        let glyphs = MayaDocument::from_bytes(bytes).unwrap().page_glyphs(0).unwrap();
+        assert_eq!(glyphs.iter().map(|g| g.unicode.as_ref()).collect::<String>(), fake);
+    }
+}
+
+#[test]
+fn test_type3_selection_gets_visible_replacement() {
+    let font = b"<< /Type /Font /Subtype /Type3 /Name /T3 /FontBBox [0 0 1000 1000] /FontMatrix [.001 0 0 .001 0 0] /FirstChar 65 /LastChar 65 /Widths [600] /CharProcs << /A 6 0 R >> /Encoding << /Type /Encoding /Differences [65 /A] >> /Resources << >> >>";
+    let doc = page("0.3 g BT /T3 12 Tf 1 0 0 1 30 150 Tm (A) Tj ET",
+        "/Font << /T3 5 0 R >>",
+        vec![font.to_vec(), stream("", b"600 0 d0 0 0 400 500 re f")]);
+    let glyphs = doc.page_glyphs(0).unwrap();
+    let origin = glyphs[0].origin;
+    let (bytes, report) = replace_value(&doc, glyphs.into_iter().map(|g| g.id).collect(), "Ada");
+    assert_eq!(report.slots_removed, 0);
+    assert!(report.entries.iter().any(|e| e.kind == ReplacementKind::SimplePlacement));
+    let glyphs = MayaDocument::from_bytes(bytes).unwrap().page_glyphs(0).unwrap();
+    assert_eq!(glyphs.iter().map(|g| g.unicode.as_ref()).collect::<String>(), "Ada");
+    assert_eq!(glyphs[0].origin, origin);
+    assert_eq!(glyphs[0].fill.components.as_slice(), &[0.3]);
+}
+
+#[test]
+fn test_stack_bytes_ignore_private_wrap_and_keep_public_rule_fixed() {
+    let fonts = "/Font << /F << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>";
+    let mut expected = None;
+    for (private, follow) in [
+        ("(XX) Tj", 152),
+        ("(XXXXXXXXXXXXXXXXXX) Tj T* (YYYYYYYYYYYYY) Tj", 140),
+    ] {
+        let doc = page(
+            &format!("20 96 m 180 96 l S BT /F 10 Tf 12 TL
+                1 0 0 1 20 168 Tm (Contact: ) Tj {private}
+                1 0 0 1 20 {follow} Tm (Public continuation) Tj
+                1 0 0 1 20 {} Tm (Further public text) Tj
+                1 0 0 1 20 78 Tm (Fixed footer) Tj ET", follow - 16),
+            fonts, vec![],
+        );
+        let ids = doc.page_glyphs(0).unwrap().into_iter()
+            .filter(|g| matches!(g.unicode.as_ref(), "X" | "Y")).map(|g| g.id).collect();
+        let (bytes, report) = replace_value(&doc, ids, "Ada");
+        assert_eq!(report.slots_removed, 0);
+        assert!(!report.entries.iter().any(|e| e.kind == ReplacementKind::StackOverflow));
+        let output = MayaDocument::from_bytes(bytes.clone()).unwrap().page_trace(0).unwrap();
+        assert_eq!(output.geometry[0].bounds, [20.0, 96.0, 180.0, 96.0]);
+        let y_at = |ch| output.glyphs.iter().find(|g| g.glyph.unicode.as_ref() == ch)
+            .unwrap().glyph.rendering_matrix.f;
+        assert_eq!(y_at("P"), 152.0);
+        let heights: Vec<_> = output.glyphs.iter().filter(|g| g.glyph.unicode.as_ref() == "F")
+            .map(|g| g.glyph.rendering_matrix.f).collect();
+        assert_eq!(heights, [136.0, 78.0]);
+        if let Some(expected) = &expected {
+            assert!(bytes == *expected, "the source wrap affected the stacked PDF");
+        } else {
+            expected = Some(bytes);
+        }
+    }
+}
+
+#[test]
+fn test_annotation_selection_without_form_owner_still_gets_a_fake() {
+    let doc = page_with_entries("", "", "/Annots [5 0 R]", vec![
+        b"<< /Type /Annot /Subtype /FreeText /Rect [20 120 180 160] /AP << /N 6 0 R >> >>".to_vec(),
+        stream(&format!("/Type /XObject /Subtype /Form /BBox [0 0 160 40] /Resources << {FALLBACK_TEST_FONT} >>"),
+            b"BT /F 12 Tf 1 0 0 1 5 20 Tm (PRIVATE) Tj ET"),
+    ]);
+    let glyphs = doc.page_glyphs(0).unwrap();
+    assert!(!glyphs.is_empty());
+    let origin = glyphs[0].origin;
+    let (bytes, report) = replace_value(&doc, glyphs.into_iter().map(|g| g.id).collect(), "Ada");
+    assert_eq!(report.slots_removed, 0);
+    assert!(report.entries.iter().any(|e| e.kind == ReplacementKind::SimplePlacement));
+    let glyphs = MayaDocument::from_bytes(bytes).unwrap().page_glyphs(0).unwrap();
+    assert_eq!(glyphs.iter().map(|g| g.unicode.as_ref()).collect::<String>(), "Ada");
+    assert_eq!(glyphs[0].origin, origin);
+}
+
+#[test]
+fn test_panel_wrap_recovers_spaces_from_public_shows() {
+    let doc = page(
+        r"0.9 g 20 40 125 140 re f 0 g BT /F 10 Tf 12 TL
+        1 0 0 1 24 168 Tm (Contact: PRIVATE) Tj T* (for details) Tj
+        1 0 0 1 24 118 Tm (one\240two\240three) Tj
+        1 0 0 1 24 94 Tm (four\240five\240six) Tj ET",
+        "/Font << /F << /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >> >>",
+        vec![],
+    );
+    let ids = doc.page_glyphs(0).unwrap().into_iter().skip("Contact: ".len())
+        .take("PRIVATE".len()).map(|g| g.id).collect();
+    let (bytes, report) = replace_value(&doc, ids, "Aaaaa\u{a0}Bbbbb\u{a0}Ccccc\u{a0}Ddddd");
+    assert!(!report.entries.iter().any(|e| e.kind == ReplacementKind::FakeOverflow), "{report:?}");
+    let glyphs = MayaDocument::from_bytes(bytes).unwrap().page_glyphs(0).unwrap();
+    let origin = |ch| glyphs.iter().find(|g| g.unicode.as_ref() == ch).unwrap().origin;
+    assert_eq!(origin("A").y, origin("B").y);
+    assert!(origin("D").y > origin("B").y);
+}
+
+#[test]
+fn test_stack_moves_block_away_from_nearby_bottom_rule() {
+    let doc = page(
+        "20 132 m 180 132 l S BT /F 10 Tf 12 TL
+        1 0 0 1 20 168 Tm (Contact: XX) Tj T* (YY) Tj
+        1 0 0 1 20 140 Tm (Public continuation) Tj ET",
+        "/Font << /F << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>",
+        vec![],
+    );
+    let ids = doc.page_glyphs(0).unwrap().into_iter()
+        .filter(|g| matches!(g.unicode.as_ref(), "X" | "Y")).map(|g| g.id).collect();
+    let (bytes, report) = replace_value(&doc, ids, "Ada");
+    assert!(!report.entries.iter().any(|e| e.kind == ReplacementKind::StackOverflow));
+    let output = MayaDocument::from_bytes(bytes).unwrap().page_trace(0).unwrap();
+    assert_eq!(output.geometry[0].bounds, [20.0, 132.0, 180.0, 132.0]);
+    let next = output.glyphs.iter().find(|g| g.glyph.unicode.as_ref() == "P").unwrap();
+    assert_eq!(next.glyph.rendering_matrix.f, 152.0);
+}
+
+#[test]
+fn test_stack_moves_down_only_when_clean_lines_clear_fixed_rule() {
+    let doc = page(
+        "20 132 m 180 132 l S BT /F 10 Tf 12 TL
+        1 0 0 1 20 168 Tm (XX) Tj
+        1 0 0 1 20 152 Tm (Public continuation) Tj ET",
+        "/Font << /F << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>",
+        vec![],
+    );
+    let ids: Vec<_> = doc.page_glyphs(0).unwrap().into_iter().take(2).map(|g| g.id).collect();
+    let word = "W".repeat(14);
+    for (count, expected_baseline, overflow) in [(2, 140.0, false), (4, 152.0, true)] {
+        let fake = vec![word.as_str(); count].join(" ");
+        let (bytes, report) = replace_value(&doc, ids.clone(), &fake);
+        assert_eq!(report.entries.iter().any(|e| e.kind == ReplacementKind::StackOverflow), overflow);
+        let output = MayaDocument::from_bytes(bytes).unwrap().page_trace(0).unwrap();
+        assert_eq!(output.geometry[0].bounds, [20.0, 132.0, 180.0, 132.0]);
+        let next = output.glyphs.iter().find(|g| g.glyph.unicode.as_ref() == "P").unwrap();
+        assert_eq!(next.glyph.rendering_matrix.f, expected_baseline);
+    }
+}
+
+#[test]
+fn test_stack_bytes_ignore_absolutely_placed_private_wrap() {
+    let fonts = "/Font << /F << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>";
+    let mut expected = None;
+    for (private, follow) in [
+        ("(XX) Tj", 152),
+        ("(XXXXXXXXXXXXXXXXXX) Tj 1 0 0 1 20 156 Tm (YYYYYYYYYYYYY) Tj", 140),
+    ] {
+        let doc = page(
+            &format!("20 96 m 180 96 l S BT /F 10 Tf 12 TL
+                1 0 0 1 20 168 Tm (Contact: ) Tj {private}
+                1 0 0 1 20 {follow} Tm (Public continuation) Tj
+                1 0 0 1 20 {} Tm (Further public text) Tj
+                1 0 0 1 20 78 Tm (Fixed footer) Tj ET", follow - 16),
+            fonts, vec![],
+        );
+        let ids = doc.page_glyphs(0).unwrap().into_iter()
+            .filter(|g| matches!(g.unicode.as_ref(), "X" | "Y")).map(|g| g.id).collect();
+        let (bytes, report) = replace_value(&doc, ids, "Ada");
+        assert_eq!(report.slots_removed, 0);
+        assert!(!report.entries.iter().any(|e| e.kind == ReplacementKind::StackOverflow));
+        let output = MayaDocument::from_bytes(bytes.clone()).unwrap().page_trace(0).unwrap();
+        assert_eq!(output.geometry[0].bounds, [20.0, 96.0, 180.0, 96.0]);
+        let y_at = |ch| output.glyphs.iter().find(|g| g.glyph.unicode.as_ref() == ch)
+            .unwrap().glyph.rendering_matrix.f;
+        assert_eq!(y_at("P"), 152.0);
+        let heights: Vec<_> = output.glyphs.iter().filter(|g| g.glyph.unicode.as_ref() == "F")
+            .map(|g| g.glyph.rendering_matrix.f).collect();
+        assert_eq!(heights, [136.0, 78.0]);
+        if let Some(expected) = &expected {
+            assert!(bytes == *expected, "the source wrap affected the stacked PDF");
+        } else {
+            expected = Some(bytes);
+        }
+    }
+}
+

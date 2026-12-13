@@ -69,23 +69,39 @@ impl Paragraph {
         }).collect()
     }
 
-    fn trim_end(&self, range: Range<usize>) -> Range<usize> {
-        range.start..range.start + self.text[range].trim_end_matches(' ').len()
+    fn trim_end(&self, range: Range<usize>, encoded_spaces: bool) -> Range<usize> {
+        let text = self.text[range.clone()].trim_end_matches(|ch| {
+            ch == ' ' || (encoded_spaces && ch == '\u{a0}')
+        });
+        range.start..range.start + text.len()
     }
 
-    fn wrap(&self, fonts: &FontCatalog, width: f32) -> Vec<Vec<Run>> {
-        // UAX #14 opportunities as in the HTML inline formatter. Shape the
-        // candidate from its new line start so kerning follows the clean text.
+    fn wrap(&self, fonts: &FontCatalog, width: f32, encoded_spaces: bool) -> Vec<Vec<Run>> {
+        // UAX #14 sees ordinary separators when the public font uses NBSP
+        // codes for them. Position and emit the original clean characters.
+        let mut offsets = Vec::new();
+        let break_text = if encoded_spaces {
+            let mut text = String::with_capacity(self.text.len());
+            offsets.resize(self.text.len() + 1, 0);
+            for (offset, ch) in self.text.char_indices() {
+                text.push(if ch == '\u{a0}' { ' ' } else { ch });
+                offsets[text.len()] = offset + ch.len_utf8();
+            }
+            text
+        } else {
+            self.text.clone()
+        };
         let mut lines = Vec::new();
         let mut start = 0;
         let mut pending: Option<(usize, Vec<Run>)> = None;
-        for (end, _) in linebreaks(&self.text) {
-            let mut candidate = self.shape(fonts, self.trim_end(start..end));
+        for (offset, _) in linebreaks(&break_text) {
+            let end = if encoded_spaces { offsets[offset] } else { offset };
+            let mut candidate = self.shape(fonts, self.trim_end(start..end, encoded_spaces));
             if advance(&candidate, 1.0, 1.0) > width {
                 if let Some((break_at, previous)) = pending.take() {
                     lines.push(previous);
                     start = break_at;
-                    candidate = self.shape(fonts, self.trim_end(start..end));
+                    candidate = self.shape(fonts, self.trim_end(start..end, encoded_spaces));
                 }
             }
             pending = Some((end, candidate));
@@ -97,7 +113,12 @@ impl Paragraph {
     }
 }
 
-pub(super) fn fit(runs: Vec<Run>, fonts: &FontCatalog, frame: Frame<'_>) -> Flow {
+pub(super) fn fit(
+    runs: Vec<Run>,
+    fonts: &FontCatalog,
+    frame: Frame<'_>,
+    encoded_spaces: bool,
+) -> Flow {
     use ReplacementKind as K;
 
     let mut flow = Flow { runs: Vec::new(), lines: 0, flags: Vec::new(), clip: None };
@@ -132,7 +153,7 @@ pub(super) fn fit(runs: Vec<Run>, fonts: &FontCatalog, frame: Frame<'_>) -> Flow
     }
     if wrap {
         let paragraph = Paragraph::new(lines.remove(0));
-        lines = paragraph.wrap(fonts, width);
+        lines = paragraph.wrap(fonts, width, encoded_spaces);
         if !frame.paragraph && lines.len() > 1 {
             flow.flags.push(K::WrappedToFit);
         }
@@ -142,10 +163,6 @@ pub(super) fn fit(runs: Vec<Run>, fonts: &FontCatalog, frame: Frame<'_>) -> Flow
     let mut overflow = false;
     for (index, mut runs) in lines.into_iter().enumerate() {
         let baseline = frame.first_baseline - index as f32 * frame.pitch;
-        if baseline <= frame.bottom {
-            overflow = true;
-            break;
-        }
         if runs.is_empty() {
             continue;
         }

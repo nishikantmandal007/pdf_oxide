@@ -125,6 +125,9 @@ impl FontCatalog {
         style: &Style,
         text: &str,
     ) -> Result<Option<(FontRun, FontChoice)>> {
+        if text.is_empty() {
+            return Ok(None);
+        }
         let key = style.object.map(|reference| Key::Indirect(reference.id, reference.gen))
             .or_else(|| Key::of(direct_page?, None, style.resource.as_deref()));
         let codes = key.as_ref().and_then(|key| public.0.get(key));
@@ -235,6 +238,14 @@ impl FontCatalog {
             (bundled::DEJAVU_SANS, "DejaVuSans")
         };
         self.add_candidate(&mut result, Some((bytes.to_vec(), 0, name.into())), FontChoice::Substitute);
+        #[cfg(any(feature = "cjk-form-fonts", feature = "cjk-render-fallback"))]
+        for (fallback, name) in [
+            (crate::fonts::form_fallback::Fallback::Cjk, "DroidSansFallback"),
+            (crate::fonts::form_fallback::Fallback::Emoji, "NotoEmoji"),
+        ] {
+            let bytes = crate::fonts::form_fallback::font_bytes(fallback);
+            self.add_candidate(&mut result, Some((bytes.to_vec(), 0, name.into())), FontChoice::Substitute);
+        }
         result
     }
 

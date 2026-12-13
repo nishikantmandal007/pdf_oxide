@@ -189,16 +189,25 @@ impl MayaDocument {
     }
 
     /// Replace selected glyphs and return a verified full rewrite.
-    /// Selections in units that cannot be regenerated are removed and reported.
+    /// Returns an error when a requested fake cannot be drawn.
     /// Returned bytes do not modify this session.
     pub fn replace_glyphs(
         &self,
         selection: &BTreeMap<usize, Vec<Replacement>>,
     ) -> Result<(Vec<u8>, ReplacementReport)> {
+        self.replace_glyphs_with_options(selection, false)
+    }
+
+    /// Replace selected glyphs, optionally allowing removal when a fake has no covering font.
+    pub fn replace_glyphs_with_options(
+        &self,
+        selection: &BTreeMap<usize, Vec<Replacement>>,
+        allow_removal_only: bool,
+    ) -> Result<(Vec<u8>, ReplacementReport)> {
         if self.needs_pass() {
             return Err(Error::InvalidOperation("PDF requires authentication".into()));
         }
-        let (removals, plan, mut report) = super::replace::prepare(self, &self.document, selection)?;
+        let (removals, plan, mut report) = super::replace::prepare(self, &self.document, selection, allow_removal_only)?;
         let mut verified = 0;
         for (page, spans) in selection {
             let scheduled: HashSet<_> = removals.get(page).into_iter().flatten().collect();
@@ -258,9 +267,11 @@ impl MayaDocument {
         let mut editor = DocumentEditor::from_bytes(self.document.source_bytes.clone())?;
         let staged_fonts = replacements.stage_fonts(&mut editor)?;
         let mut appended = BTreeMap::new();
+        let mut moved = BTreeMap::new();
         let mut marked = BTreeMap::<usize, BTreeMap<String, String>>::new();
         for (page, glyphs, removed) in &removals {
-            let mut emissions = replacements.pages.remove(page).map(|plan| {
+            let mut emissions = replacements.pages.remove(page).map(|mut plan| {
+                moved.insert(*page, std::mem::take(&mut plan.moved));
                 plan.emit(&self.document, &contents[*page].stream, &staged_fonts)
             }).transpose()?.unwrap_or_default();
             if let Some(emission) = emissions.get(&[][..]) {
@@ -366,8 +377,21 @@ impl MayaDocument {
             if expected_survivors.len() != actual.len() {
                 return Err(Error::InvalidOperation(format!("glyph removal changed the glyph count on page {page}")));
             }
+            let moved_on_page = moved.get(&page);
+            let page_geometry = if moved_on_page.is_some_and(|glyphs| !glyphs.is_empty()) {
+                Some(super::geometry::PageGeometry::read(&self.document, page)?)
+            } else {
+                None
+            };
             for (expected, actual) in expected_survivors.into_iter().zip(&actual) {
-                if !unchanged(expected, actual) {
+                let mut origin = expected.origin;
+                if let Some((geometry, shift)) = page_geometry.as_ref().zip(
+                    moved_on_page.and_then(|glyphs| glyphs.get(&expected.id)),
+                ) {
+                    origin.x += geometry.user_to_page.c * shift;
+                    origin.y += geometry.user_to_page.d * shift;
+                }
+                if !unchanged(expected, actual, origin) {
                     return Err(Error::InvalidOperation(format!("glyph removal changed glyph {} on page {page}", expected.id)));
                 }
             }
@@ -409,7 +433,7 @@ fn same_base_font(a: &str, b: &str) -> bool {
 
 /// Whether a surviving glyph is drawn exactly as before: same text, font,
 /// size, colours, text state and rendering matrix (origin within 0.01pt).
-fn unchanged(a: &GlyphRecord, b: &GlyphRecord) -> bool {
+fn unchanged(a: &GlyphRecord, b: &GlyphRecord, origin: crate::geometry::Point) -> bool {
     let near = |x: f32, y: f32, tolerance: f32| (x - y).abs() <= tolerance;
     let (m, n) = (&a.rendering_matrix, &b.rendering_matrix);
     a.unicode == b.unicode
@@ -422,6 +446,6 @@ fn unchanged(a: &GlyphRecord, b: &GlyphRecord) -> bool {
         && near(a.horizontal_scaling, b.horizontal_scaling, 1e-4)
         && near(a.rise, b.rise, 1e-3)
         && near(m.a, n.a, 1e-3) && near(m.b, n.b, 1e-3) && near(m.c, n.c, 1e-3) && near(m.d, n.d, 1e-3)
-        && near(a.origin.x, b.origin.x, 0.01)
-        && near(a.origin.y, b.origin.y, 0.01)
+        && near(origin.x, b.origin.x, 0.01)
+        && near(origin.y, b.origin.y, 0.01)
 }

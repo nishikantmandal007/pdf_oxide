@@ -212,7 +212,12 @@ pub(super) fn remove_from_page(
     removed: &HashSet<GlyphId>,
     mut emissions: BTreeMap<Vec<usize>, super::replace::StreamEmission>,
 ) -> Result<()> {
-    let appended = emissions.remove(&[][..]);
+    let mut appended = emissions.remove(&[][..]);
+    if let Some(layer) = &mut appended {
+        if !layer.anchors.is_empty() {
+            emissions.entry(Vec::new()).or_default().anchors = std::mem::take(&mut layer.anchors);
+        }
+    }
     let mut removal = Removal::new(document, editor, uses, page, glyphs, removed, emissions);
     let Some(mut result) = removal.stream(content, &[])? else {
         return Ok(());
@@ -547,9 +552,9 @@ impl<'a> Removal<'a> {
         }
         let mut renames = StreamRenames::new();
         let mut added: HashMap<&'static str, Vec<(String, ObjectRef)>> = HashMap::new();
-        let emission = self.emissions.remove(path).unwrap_or_default();
+        let mut emission = self.emissions.remove(path).unwrap_or_default();
         if !emission.fonts.is_empty() {
-            added.insert("Font", emission.fonts.into_iter().collect());
+            added.insert("Font", std::mem::take(&mut emission.fonts).into_iter().collect());
         }
         let mut fallback_font_names: HashMap<Option<ObjectRef>, String> = HashMap::new();
 
@@ -714,7 +719,7 @@ impl<'a> Removal<'a> {
         let direct_hit = (0..stream.operators.len()).any(|i| self.hit.contains(&(path.to_vec(), i)));
         let content_changed = direct_hit || renames.has_op_renames() || !stripped.is_empty();
         let (bytes, entry_live, has_survivors) = if content_changed {
-            self.rewrite(stream, path, &renames, &stripped, &emission.insertions)
+            self.rewrite(stream, path, &renames, &stripped, &emission)
         } else {
             let live = self.untouched_entry_live(stream, path);
             let surv = self.stream_has_survivors(stream, path);
@@ -876,7 +881,7 @@ impl<'a> Removal<'a> {
         path: &[usize],
         renames: &StreamRenames,
         stripped: &HashMap<usize, Object>,
-        insertions: &BTreeMap<usize, Vec<u8>>,
+        emission: &super::replace::StreamEmission,
     ) -> (Vec<u8>, StateLive, bool) {
         let n = stream.operators.len();
         let mut actions = vec![OpAction::Verbatim; n];
@@ -950,12 +955,25 @@ impl<'a> Removal<'a> {
         );
 
         // Step 3: Drop empty BDC/BMC..EMC wrappers and empty q..Q shells.
-        self.prune_empty_shells(stream, renames, &mut actions, &mut prepend_state, &mut touched_op, insertions);
+        self.prune_empty_shells(stream, renames, &mut actions, &mut prepend_state, &mut touched_op, &emission.insertions);
 
         // Step 4: Serialize final stream bytes.
         let mut out = Vec::with_capacity(stream.bytes.len());
         let mut has_survivors = false;
+        let mut translation = None;
         for (index, spanned) in stream.operators.iter().enumerate() {
+            match spanned.operator {
+                Operator::BeginText => translation = None,
+                Operator::Tm { .. } => translation = emission.anchors.get(&index).copied(),
+                _ => {},
+            }
+            let write = |out: &mut Vec<u8>, op: &Operator| {
+                if let (Some([dx, dy]), Operator::Tm { a, b, c, d, e, f }) = (translation, op) {
+                    serialize_operator(out, &Operator::Tm { a: *a, b: *b, c: *c, d: *d, e: e + dx, f: f + dy });
+                } else {
+                    serialize_operator(out, op);
+                }
+            };
             for op in &prepend_state[index] {
                 serialize_operator(&mut out, op);
             }
@@ -969,12 +987,16 @@ impl<'a> Removal<'a> {
                             }
                         }
                     }
-                    out.extend_from_slice(&stream.bytes[spanned.range.clone()]);
-                    out.push(b'\n');
+                    if translation.is_some() && matches!(spanned.operator, Operator::Tm { .. }) {
+                        write(&mut out, &spanned.operator);
+                    } else {
+                        out.extend_from_slice(&stream.bytes[spanned.range.clone()]);
+                        out.push(b'\n');
+                    }
                 },
                 OpAction::AnchorVerbatim(m) => {
                     has_survivors = true;
-                    serialize_operator(
+                    write(
                         &mut out,
                         &Operator::Tm { a: m.a, b: m.b, c: m.c, d: m.d, e: m.e, f: m.f },
                     );
@@ -986,11 +1008,11 @@ impl<'a> Removal<'a> {
                         has_survivors = true;
                     }
                     for op in ops {
-                        serialize_operator(&mut out, op);
+                        write(&mut out, op);
                     }
                 },
             }
-            if let Some(bytes) = insertions.get(&index) {
+            if let Some(bytes) = emission.insertions.get(&index) {
                 out.extend(bytes);
                 has_survivors = true;
             }

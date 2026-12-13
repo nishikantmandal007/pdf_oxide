@@ -3,6 +3,7 @@
 pub(super) mod canonical;
 mod fonts;
 mod reflow;
+mod stack;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -43,8 +44,8 @@ pub enum FontChoice {
 /// A diagnostic about the replacement or its source layout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ReplacementKind {
-    /// The slot could not be regenerated. Its selected glyphs were removed.
-    NotYetSupported,
+    /// The slot required simple placement at the source text pen.
+    SimplePlacement,
     /// Removal preserved the positions of public glyphs flowing after the selection.
     RemovalGeometryResidual,
     /// A selected span used multiple styles. Its first style was used for the fake.
@@ -55,6 +56,8 @@ pub enum ReplacementKind {
     MissingGlyph,
     /// The replacement was clipped to its container.
     FakeOverflow,
+    /// A text column would cross a fixed boundary after reflow.
+    StackOverflow,
     /// The replacement uses fewer or more lines than the source.
     ParagraphLineCountDelta,
     /// The single-line fit used horizontal scaling.
@@ -127,6 +130,8 @@ impl ReplacementPlan {
 #[derive(Default)]
 pub(super) struct PagePlan {
     streams: BTreeMap<Vec<usize>, Vec<Line>>,
+    anchors: BTreeMap<Vec<usize>, BTreeMap<usize, [f32; 2]>>,
+    pub(super) moved: HashMap<GlyphId, f32>,
 }
 
 #[derive(Default)]
@@ -137,6 +142,7 @@ pub(super) struct StreamEmission {
     pub(super) text: String,
     pub(super) insertions: BTreeMap<usize, Vec<u8>>,
     pub(super) marked_text: BTreeMap<String, String>,
+    pub(super) anchors: BTreeMap<usize, [f32; 2]>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -200,6 +206,7 @@ struct Line {
     text: String,
     form: Option<FormPlacement>,
     clip: Option<[f32; 4]>,
+    pen: Option<[f32; 2]>,
 }
 
 #[derive(Clone)]
@@ -216,6 +223,7 @@ pub(super) fn prepare(
     maya: &MayaDocument,
     document: &PdfDocument,
     requests: &BTreeMap<usize, Vec<Replacement>>,
+    allow_removal_only: bool,
 ) -> Result<(Selection, ReplacementPlan, ReplacementReport)> {
     let mut plan = ReplacementPlan::default();
     let mut report = ReplacementReport::default();
@@ -285,13 +293,16 @@ pub(super) fn prepare(
             return Err(invalid("replacement glyph span has no slot unit"));
         }
 
-        let rotation = maya.page_rotation(page)?;
         let content = maya.page_content(page)?;
         let mut marker_names: HashSet<_> = trace.marked_content.iter()
             .map(|mark| mark.tag.clone()).collect();
         let text_clips: HashSet<_> = trace.glyphs.iter()
             .filter(|g| g.glyph.render_mode >= 4)
             .map(|g| (g.glyph.id.path.as_ref(), g.glyph.id.operator)).collect();
+        let type3_shows: HashSet<_> = trace.surfaces.iter().filter_map(|surface| {
+            matches!(surface.kind, SurfaceKind::CharProc { .. })
+                .then_some((surface.source.path.as_ref(), surface.source.operator))
+        }).collect();
         let mut blocks = Vec::new();
         let mut text_objects = HashMap::new();
         for (slot_index, (slot, glyphs, spans)) in units.into_iter().enumerate() {
@@ -314,6 +325,7 @@ pub(super) fn prepare(
         let mut next_marker = 0;
         let mut page_plan = PagePlan::default();
         let mut reported_encodings = HashSet::new();
+        let mut stack_edits: BTreeMap<Vec<usize>, Vec<stack::Edit>> = BTreeMap::new();
         // Every request enters R1 even when its slot cannot be regenerated.
         let mut remove: HashSet<GlyphId> = hits.keys().cloned().collect();
         let mut last_reported_slot = None;
@@ -325,6 +337,12 @@ pub(super) fn prepare(
             });
             let mut encoded_word_spaces = false;
             if slot.direction == [1.0, 0.0] {
+                if slot.alignment == Alignment::Start
+                    && slot.risks.contains(&LeakAudit::NoIndependentContainer)
+                {
+                    let start = glyphs[0].glyph.line_matrix.multiply(&glyphs[0].ctm).e;
+                    slot.padding_left = (start - slot.container[0]).max(0.0);
+                }
                 extend_open_rail(&mut slot, &trace, glyphs[0], &affected_units, &edited_anchors);
                 if matches!(slot.alignment, Alignment::Start | Alignment::Justified)
                     && !positions.is_empty()
@@ -367,81 +385,146 @@ pub(super) fn prepare(
             }) {
                 flag(K::AssociatedTextResidual);
             }
-            let mut fallback = |kind| {
-                flag(kind);
-                if unit_spans.iter().any(|&(_, end, _)| {
-                    glyphs.get(end).is_some_and(|next| {
-                        let tail = glyphs[end - 1];
-                        !hits.contains_key(&next.glyph.id) && tail.glyph.id.path == next.glyph.id.path
-                            && tail.glyph.line_matrix == next.glyph.line_matrix
-                    })
-                }) {
-                    flag(K::RemovalGeometryResidual);
-                }
-                report.slots_removed += 1;
-            };
-            let Some(owner) = form_stream(&content.stream, path) else {
-                fallback(K::NotYetSupported);
-                continue;
-            };
-            if slot.direction != [1.0, 0.0] || rotation != 0
-                || glyphs.iter().any(|g| g.glyph.id.path.as_ref() != path || !supported_glyph(&trace, g))
-            {
-                fallback(K::NotYetSupported);
-                continue;
-            }
-
+            let owner = form_stream(&content.stream, path);
+            let anchor = owner.filter(|_| !path.is_empty())
+                .and_then(|owner| form_anchor(owner, &glyphs, first, &text_clips));
             let (clean, mixed) = clean_runs(&glyphs, &unit_spans, spans, &slot, encoded_word_spaces);
-            if clean.iter().any(|(style, text)| !style.supported() || !text.chars().all(latin)) {
-                fallback(K::NotYetSupported);
-                continue;
-            }
-            let form = if path.is_empty() {
-                None
-            } else {
-                let Some((end_text, inverse)) = form_anchor(owner, &glyphs, first, &text_clips) else {
-                    fallback(K::NotYetSupported);
-                    continue;
-                };
-                // Operator numbers change during the rewrite. A fresh marker
-                // lets verification identify only the regenerated runs.
-                let marker = loop {
-                    next_marker += 1;
-                    let name = format!("MayaReplacementLine{next_marker}");
-                    if marker_names.insert(name.clone()) {
-                        break name;
-                    }
-                };
-                Some(FormPlacement { end_text, inverse, stroke_scale: first.ctm.a.hypot(first.ctm.b), marker })
-            };
-
+            let can_reflow = owner.is_some() && (path.is_empty() || anchor.is_some())
+                && slot.direction == [1.0, 0.0]
+                && glyphs.iter().all(|g| g.glyph.id.path.as_ref() == path
+                    && !type3_shows.contains(&(path, g.glyph.id.operator))
+                    && supported_glyph(&trace, g))
+                && clean.iter().all(|(style, _)| style.supported());
             let expected_runs = clean.len();
             let mut runs = Vec::with_capacity(expected_runs);
-            for (style, text) in clean {
-                let Some((font, choice)) = plan.fonts.encode(
-                    document, path.is_empty().then_some(page), owner, &public, &style, &text,
-                )? else {
-                    break;
-                };
-                runs.push(reflow::Run { style, text, font, choice });
+            if let Some(owner) = owner.filter(|_| can_reflow) {
+                for (style, text) in clean {
+                    let Some((font, choice)) = plan.fonts.encode(
+                        document, path.is_empty().then_some(page), owner, &public, &style, &text,
+                    )? else {
+                        runs.clear();
+                        break;
+                    };
+                    runs.push(reflow::Run { style, text, font, choice });
+                }
             }
-            if runs.len() != expected_runs {
-                fallback(K::MissingGlyph);
+            if !can_reflow || runs.len() != expected_runs {
+                flag(K::SimplePlacement);
+                let mut choices = BTreeSet::new();
+                let mut missing = false;
+                for &(start, end, index) in &unit_spans {
+                    let fake = &spans[index].fake;
+                    if fake.is_empty() {
+                        continue;
+                    }
+                    let first = glyphs[start];
+                    let selected = &glyphs[start..end];
+                    let path = first.glyph.id.path.as_ref();
+                    let owner = form_stream(&content.stream, path);
+                    let anchor = owner.filter(|_| !path.is_empty()
+                        && trace.visibility.get(first.visibility).is_some_and(|v| *v == Default::default()))
+                        .and_then(|owner| form_anchor(owner, selected, first, &text_clips));
+                    let emit_path = if anchor.is_some() { path } else { &[] };
+                    let owner = owner.filter(|_| emit_path == path).unwrap_or(&content.stream);
+                    let direction = slot.direction;
+                    let Some(mut style) = simple_style(first, &trace, hits, direction) else {
+                        return Err(invalid("replacement has no finite writing frame"));
+                    };
+                    if emit_path != path {
+                        style.object = None;
+                        style.resource = None;
+                    }
+                    if anchor.is_none() && (emit_path != path || first.clip.is_some()) {
+                        flag(K::PaintOrderOrClip);
+                    }
+                    let Some((font, choice)) = plan.fonts.encode(
+                        document, emit_path.is_empty().then_some(page), owner, &public, &style, fake,
+                    )? else {
+                        if !allow_removal_only {
+                            return Err(invalid("no replacement font covers the requested text"));
+                        }
+                        flag(K::MissingGlyph);
+                        missing = true;
+                        continue;
+                    };
+                    if glyphs.get(end).is_some_and(|next| {
+                        next.glyph.id.path == first.glyph.id.path
+                            && next.glyph.line_matrix == glyphs[end - 1].glyph.line_matrix
+                            && !hits.contains_key(&next.glyph.id)
+                    }) {
+                        flag(K::RemovalGeometryResidual);
+                    }
+                    let matrix = first.glyph.text_matrix.multiply(&first.ctm);
+                    let mut x = 0.0;
+                    let positions = font.glyphs.iter().map(|g| {
+                        let point = (x + g.offset[0] * style.size * style.horizontal, g.offset[1] * style.size);
+                        x += (g.advance * style.size + style.spacing
+                            + if g.end_space { style.word_spacing } else { 0.0 }) * style.horizontal;
+                        point
+                    }).collect();
+                    let form = anchor.map(|anchor| placement(anchor, first, &mut marker_names, &mut next_marker));
+                    plan.fonts.retain(&font, fake);
+                    choices.insert(choice);
+                    page_plan.streams.entry(emit_path.to_vec()).or_default().push(Line {
+                        style, font, positions, baseline: 0.0, text: fake.clone(), form, clip: None,
+                        pen: Some([matrix.e, matrix.f]),
+                    });
+                }
+                if choices.contains(&FontChoice::Substitute) {
+                    flag(K::FontSubstituted);
+                }
+                for choice in choices {
+                    *report.font_choices.entry(choice).or_default() += 1;
+                }
+                if missing {
+                    report.slots_removed += 1;
+                } else {
+                    if lines == 1 {
+                        report.single_line_units += 1;
+                    } else {
+                        report.multi_line_units += 1;
+                    }
+                    report.slots_replaced += 1;
+                }
                 continue;
             }
+            let form = anchor.map(|anchor| placement(anchor, first, &mut marker_names, &mut next_marker));
             if mixed {
                 flag(K::MixedStyle);
             }
             if form.is_none() && first.clip.is_some() {
                 flag(K::PaintOrderOrClip);
             }
-            let frame = writing_frame(&slot, &trace, glyphs[0], &affected_units, &edited_anchors, positions);
+            let mut frame = writing_frame(&slot, &trace, glyphs[0], &affected_units, &edited_anchors, positions);
             if frame.first_baseline > slot.container[2] || frame.first_baseline <= slot.container[3]
                 || (slot.risks.contains(&LeakAudit::PossibleAutofitColumn) && slot.baselines.is_empty())
             {
                 flag(K::NoIndependentBaseline);
             }
-            let flow = reflow::fit(runs, &plan.fonts, frame);
+            let anchor = positions[glyphs[0].glyph.id.operator].absolute;
+            let stackable = anchor.is_some()
+                && stack::has_only_located_paint(&content.stream, path)
+                && matches!(slot.alignment, Alignment::Start | Alignment::Justified)
+                && !matches!(slot.provenance, ContainerProvenance::AcroForm | ContainerProvenance::FreeText)
+                && glyphs.iter().take_while(|g| !hits.contains_key(&g.glyph.id))
+                    .all(|g| positions[g.glyph.id.operator].absolute == anchor)
+                && trace.glyphs.iter().filter(|g| g.glyph.id.path.as_ref() == path
+                    && positions.get(g.glyph.id.operator).is_some_and(|p| p.absolute == anchor))
+                    .all(|g| slot.unit.contains(&g.glyph.id));
+            let fixed_bottom = frame.bottom;
+            let pitch = frame.pitch;
+            let stackable = stackable && slot.container[2] - slot.container[3] >= 3.0 * pitch;
+            let can_stack = stackable && stack::has_successor(&trace, glyphs[0], positions, slot.container[1]);
+            if can_stack {
+                frame.bottom = slot.container[3];
+                frame.can_wrap = frame.first_baseline - pitch > frame.bottom;
+                frame.paragraph |= frame.can_wrap
+                    && positions[glyphs[0].glyph.id.operator].leading.is_some();
+            }
+            let break_encoded_spaces = encoded_word_spaces || (frame.paragraph
+                && runs.iter().any(|run| run.text.contains('\u{a0}'))
+                && public_encoded_spaces(&trace, glyphs[0], &affected_units));
+            let flow = reflow::fit(runs, &plan.fonts, frame, break_encoded_spaces);
             if flow.lines != lines && (lines > 1 || flow.lines > 1) {
                 flag(K::ParagraphLineCountDelta);
             }
@@ -452,13 +535,25 @@ pub(super) fn prepare(
                 flag(K::Layout(LeakAudit::AmbiguousAlignment));
             }
             let mut choices = BTreeSet::new();
+            let start = page_plan.streams.entry(path.to_vec()).or_default().len();
             for placed in flow.runs {
                 let reflow::Run { style, font, text, choice } = placed.run;
                 choices.insert(choice);
                 plan.fonts.retain(&font, &text);
                 page_plan.streams.entry(path.to_vec()).or_default().push(Line {
                     style, font, positions: placed.positions, baseline: placed.baseline,
-                    text, form: form.clone(), clip: flow.clip,
+                    text, form: form.clone(), clip: flow.clip, pen: None,
+                });
+            }
+            if let Some(anchor) = anchor.filter(|_| stackable) {
+                let end = page_plan.streams.get(path).map_or(start, Vec::len);
+                stack_edits.entry(path.to_vec()).or_default().push(stack::Edit {
+                    anchor, runs: start..end, lines: flow.lines, pitch,
+                    right: slot.container[1], fixed_bottom, top: slot.container[2],
+                    report: ReplacementEntry {
+                        page, slot: index, container: slot.container, direction: slot.direction,
+                        kind: K::StackOverflow,
+                    },
                 });
             }
             if choices.contains(&FontChoice::Substitute) {
@@ -489,6 +584,10 @@ pub(super) fn prepare(
             remove.extend(slot.unit);
             report.slots_replaced += 1;
         }
+        stack::apply(
+            &trace, &content.stream, &text_objects, &affected_units, stack_edits,
+            &mut page_plan, &mut report.entries,
+        );
         if !remove.is_empty() {
             plan.pages.insert(page, page_plan);
             let mut remove: Vec<_> = remove.into_iter().collect();
@@ -687,11 +786,69 @@ fn form_anchor(
     None
 }
 
-fn latin(ch: char) -> bool {
-    // Latin, combining marks and common punctuation/symbols used in Latin text.
-    matches!(ch as u32, 0x20..=0x7e | 0xa0..=0x24f | 0x300..=0x36f
-        | 0x037e | 0x1e00..=0x1eff | 0x2000..=0x206f | 0x20a0..=0x20cf
-        | 0x2100..=0x214f | 0x2190..=0x22ff | 0xfb00..=0xfb06)
+fn placement(
+    (end_text, inverse): (usize, Matrix),
+    first: &TraceGlyph,
+    names: &mut HashSet<String>,
+    next: &mut usize,
+) -> FormPlacement {
+    let marker = loop {
+        *next += 1;
+        let name = format!("MayaReplacementLine{next}");
+        if names.insert(name.clone()) {
+            break name;
+        }
+    };
+    FormPlacement { end_text, inverse, stroke_scale: first.ctm.a.hypot(first.ctm.b), marker }
+}
+
+fn simple_style(
+    first: &TraceGlyph,
+    trace: &PageTrace,
+    hits: &HashMap<GlyphId, usize>,
+    [dx, dy]: [f32; 2],
+) -> Option<Style> {
+    let mut style = Style::read(first);
+    let matrix = first.glyph.text_matrix.multiply(&first.ctm);
+    if ![matrix.e, matrix.f, dx, dy].into_iter().all(f32::is_finite) {
+        return None;
+    }
+    let readable = |style: &Style| {
+        style.size.is_finite() && style.size > 0.0 && style.horizontal.is_finite()
+            && style.horizontal > 0.0 && style.render <= 2
+            && device_color(&style.fill) && device_color(&style.stroke)
+    };
+    if !readable(&style) {
+        if let Some(public) = trace.glyphs.iter()
+            .filter(|g| g.glyph.id.path == first.glyph.id.path && !hits.contains_key(&g.glyph.id)
+                && default_paint_state(trace, g))
+            .min_by_key(|g| g.order.abs_diff(first.order))
+            .map(Style::read).filter(readable)
+        {
+            style = public;
+        } else {
+            style.fill = Color::initial("DeviceGray");
+            style.stroke = style.fill.clone();
+            style.render = 0;
+            if !style.size.is_finite() || style.size <= 0.0 {
+                return None;
+            }
+            if !style.horizontal.is_finite() || style.horizontal <= 0.0 {
+                style.horizontal = 1.0;
+            }
+        }
+    }
+    let sx = matrix.a.hypot(matrix.b);
+    let sy = matrix.c.hypot(matrix.d);
+    if !sx.is_finite() || !sy.is_finite() || sx <= 0.0 || sy <= 0.0 {
+        return None;
+    }
+    style.matrix = if (matrix.a / sx - dx).abs() + (matrix.b / sx - dy).abs() <= 0.01 {
+        [matrix.a, matrix.b, matrix.c, matrix.d]
+    } else {
+        [dx * sx, dy * sx, -dy * sy, dx * sy]
+    };
+    Some(style)
 }
 
 fn clean_runs(
@@ -789,16 +946,18 @@ fn extend_open_rail(
     edited_anchors: &[&TraceGlyph],
 ) {
     let bordered = slot.provenance == ContainerProvenance::StrokedGridCell;
-    if !matches!(slot.provenance, ContainerProvenance::Clip | ContainerProvenance::FormBBox
+    if !matches!(slot.provenance, ContainerProvenance::FilledCell | ContainerProvenance::Clip | ContainerProvenance::FormBBox
         | ContainerProvenance::PublicRowRail | ContainerProvenance::PageMargin
         | ContainerProvenance::StrokedGridCell)
-        || slot.alignment != Alignment::Start
+        || !matches!(slot.alignment, Alignment::Start | Alignment::Justified)
     {
         return;
     }
     let inferred_right = slot.container[1];
-    let (_, _, width, _) = trace.page_geometry.rect;
-    let mut right = trace.page_geometry.page_to_user.transform_point(width, 0.0).x;
+    let (_, _, width, height) = trace.page_geometry.rect;
+    let mut right = [(0.0, 0.0), (width, 0.0), (width, height), (0.0, height)]
+        .into_iter().map(|(x, y)| trace.page_geometry.page_to_user.transform_point(x, y).x)
+        .fold(f32::NEG_INFINITY, f32::max);
     let mut clip = first.clip;
     while let Some(index) = clip {
         let frame = &trace.clips[index];
@@ -818,6 +977,20 @@ fn extend_open_rail(
 
     let y = baseline(first);
     let em = first.glyph.rendering_matrix.d.abs();
+    let x = first.glyph.line_matrix.multiply(&first.ctm).e;
+    let panel = trace.geometry.iter().filter_map(|paint| {
+        let [left, bottom, edge, top] = paint.bounds;
+        let [shape] = paint.path.as_slice() else { return None };
+        shape.rectangle?;
+        // Only a rectangle enclosing the authored start can supply its
+        // panel width. Leave symmetric padding when an inset is present.
+        (paint.source.path == first.glyph.id.path && paint.visibility == first.visibility
+            && left <= x && x - left <= em * 2.0
+            && bottom < y && y < top && top - bottom >= em * 2.0
+            && edge > inferred_right && edge <= right)
+            .then_some(edge - (x - left))
+    }).min_by(f32::total_cmp);
+    right = right.min(panel.unwrap_or(right));
     // A column inferred from distant rows can pass through an isolated heading
     // or footer. Keep physical separators and columns with nearby text.
     let separator = trace.geometry.iter().filter_map(|paint| {
@@ -835,20 +1008,24 @@ fn extend_open_rail(
         };
         (x >= inferred_right - 0.5 * em && x <= right).then_some(x)
     }).min_by(f32::total_cmp);
-    if bordered && separator.is_none() {
+    if (bordered || slot.provenance == ContainerProvenance::FilledCell) && separator.is_none() && panel.is_none() {
         // A painted cell needs a physical right edge before it can be
         // widened. A page edge alone cannot establish its width.
         return;
     }
     right = right.min(separator.unwrap_or(right));
-    let has_neighbor = trace.glyphs.iter().filter(|g| !affected_units.contains(&g.glyph.id))
+    let neighbor = trace.glyphs.iter().filter(|g| !affected_units.contains(&g.glyph.id))
         .chain(edited_anchors.iter().copied())
-        .any(|g| {
+        .filter_map(|g| {
             let x = g.glyph.line_matrix.multiply(&g.ctm).e;
-            g.glyph.id.path == first.glyph.id.path && default_paint_state(trace, g)
-                && x >= inferred_right - 0.25 && x < right && (baseline(g) - y).abs() < em
-        });
-    if right > inferred_right + 0.5 * em && !has_neighbor {
+            (g.glyph.id.path == first.glyph.id.path && default_paint_state(trace, g)
+                && x >= inferred_right - 0.25 && x < right && (baseline(g) - y).abs() < em)
+                .then_some(x)
+        }).min_by(f32::total_cmp);
+    if let Some(neighbor) = neighbor {
+        right = right.min(neighbor - 0.5 * em);
+    }
+    if right > inferred_right + 0.5 * em {
         slot.container[1] = right;
         slot.padding_right = 0.0;
     }
@@ -903,6 +1080,34 @@ fn public_justification(
         }
     }
     (paragraphs.len() >= 2).then_some(encoded_spaces.len() >= 2)
+}
+
+fn public_encoded_spaces(
+    trace: &PageTrace,
+    first: &TraceGlyph,
+    affected_units: &HashSet<GlyphId>,
+) -> bool {
+    let mut shows = BTreeMap::<usize, (usize, usize)>::new();
+    for g in &trace.glyphs {
+        let glyph = &g.glyph;
+        if glyph.id.path != first.glyph.id.path || glyph.font_resource != first.glyph.font_resource
+            || glyph.font_object != first.glyph.font_object || affected_units.contains(&glyph.id)
+            || !default_paint_state(trace, g)
+        {
+            continue;
+        }
+        match glyph.unicode.as_ref() {
+            "\u{a0}" => shows.entry(glyph.id.operator).or_default().0 += 1,
+            " " => shows.entry(glyph.id.operator).or_default().1 += 1,
+            _ => {},
+        }
+    }
+    let total: usize = shows.values().map(|&(encoded, ordinary)| encoded + ordinary).sum();
+    let encoded: usize = shows.values().map(|&(encoded, _)| encoded).sum();
+    // Require repeated public shows and predominant use of the same code.
+    // Preserve intentional NBSP in a font that also uses ordinary spaces.
+    shows.values().filter(|&&(encoded, ordinary)| encoded >= 2 && ordinary == 0).count() >= 2
+        && encoded >= total - total / 10
 }
 
 fn writing_frame<'a>(
@@ -966,7 +1171,7 @@ fn writing_frame<'a>(
 
 impl PagePlan {
     pub(super) fn emit(
-        self,
+        mut self,
         document: &PdfDocument,
         content: &ContentStream,
         staged: &[Option<StagedFont>],
@@ -974,7 +1179,9 @@ impl PagePlan {
         self.streams.into_iter().map(|(path, lines)| {
             let owner = form_stream(content, &path)
                 .ok_or_else(|| invalid("replacement Form invocation is missing"))?;
-            Ok((path, emit_stream(lines, document, owner, staged)?))
+            let mut emission = emit_stream(lines, document, owner, staged)?;
+            emission.anchors = self.anchors.remove(&path).unwrap_or_default();
+            Ok((path, emission))
         }).collect()
     }
 }
@@ -1062,7 +1269,7 @@ fn emit_stream(
                 glyph.code.to_be_bytes()[4 - glyph.len..].to_vec()
             };
             let y = line.baseline + y;
-            if let Some(pen) = pen_x.filter(|_| y == baseline) {
+            if let Some(pen) = pen_x.filter(|_| y == baseline && line.pen.is_none()) {
                 let displacement = x - pen;
                 if f32::abs(displacement) > 0.0001 {
                     let adjust = -1000.0 * displacement / style.distance(style.size);
@@ -1073,7 +1280,8 @@ fn emit_stream(
                     operators.push(Operator::TJ { array: std::mem::take(&mut run) });
                 }
                 baseline = y;
-                let matrix = Matrix { a, b, c, d, e: x, f: y };
+                let (e, f) = line.pen.map_or((x, y), |[e, f]| (e + a * x + c * y, f + b * x + d * y));
+                let matrix = Matrix { a, b, c, d, e, f };
                 let Matrix { a, b, c, d, e, f } = line.form.as_ref()
                     .map_or(matrix, |form| matrix.multiply(&form.inverse));
                 operators.push(Operator::Tm { a, b, c, d, e, f });

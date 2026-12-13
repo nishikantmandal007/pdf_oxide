@@ -204,10 +204,12 @@ impl PyMayaDocument {
     }
 
     /// Replace glyph spans and return the PDF bytes and replacement report.
+    #[pyo3(signature = (selection, *, allow_removal_only=false))]
     fn replace_glyphs<'py>(
         &self,
         py: Python<'py>,
         selection: std::collections::BTreeMap<usize, Vec<(Vec<PyRef<'py, PyGlyph>>, String)>>,
+        allow_removal_only: bool,
     ) -> PyResult<(Bound<'py, PyBytes>, Bound<'py, pyo3::types::PyDict>)> {
         use crate::maya::{FontChoice, Replacement, ReplacementKind};
         use pyo3::types::PyDict;
@@ -222,7 +224,7 @@ impl PyMayaDocument {
             }
             replacements.insert(page, page_replacements);
         }
-        let (bytes, report) = self.inner.replace_glyphs(&replacements)
+        let (bytes, report) = self.inner.replace_glyphs_with_options(&replacements, allow_removal_only)
             .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
         let entries = report.entries.into_iter().map(|entry| {
             let dict = PyDict::new(py);
